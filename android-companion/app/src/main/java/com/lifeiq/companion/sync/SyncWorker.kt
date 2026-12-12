@@ -1,0 +1,119 @@
+package com.lifeiq.companion.sync
+
+import android.content.Context
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import com.lifeiq.companion.collectors.SmsCollector
+import com.lifeiq.companion.collectors.UsageTracker
+import com.lifeiq.companion.data.AppConfigStore
+import com.lifeiq.companion.data.DeviceSyncRequest
+import com.lifeiq.companion.data.LifeIqApiClient
+import com.lifeiq.companion.data.LocalQueueStore
+import com.lifeiq.companion.data.SyncResult
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.TimeUnit
+
+object SyncManager {
+    private const val PERIODIC_WORK_NAME = "lifeiq_periodic_sync"
+    private const val EVENT_WORK_NAME = "lifeiq_debounced_event_sync"
+    private val syncMutex = Mutex()
+
+    fun schedulePeriodicSync(context: Context) {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
+        val request = PeriodicWorkRequestBuilder<SyncWorker>(30, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .build()
+
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            PERIODIC_WORK_NAME,
+            ExistingPeriodicWorkPolicy.KEEP,
+            request,
+        )
+    }
+
+    /**
+     * Triggers an immediate sync after a 5-second debounce window so a payment notification
+     * and its matching bank SMS arriving seconds apart are batched into one API request.
+     */
+    fun triggerDebouncedEventSync(context: Context) {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
+        val request = OneTimeWorkRequestBuilder<EventOnlySyncWorker>()
+            .setInitialDelay(5, TimeUnit.SECONDS)
+            .setConstraints(constraints)
+            .build()
+
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            EVENT_WORK_NAME,
+            ExistingWorkPolicy.REPLACE,
+            request,
+        )
+    }
+
+    suspend fun syncNow(context: Context, includeUsage: Boolean = true): Result<SyncResult> = syncMutex.withLock {
+        val config = AppConfigStore(context)
+        val queue = LocalQueueStore(context)
+        val api = LifeIqApiClient(config)
+
+        if (includeUsage) {
+            SmsCollector.collectNewInboxSms(context, queue)
+        }
+        val usageLogs = if (includeUsage) UsageTracker.collectTodayUsage(context) else emptyList()
+        val pendingEvents = queue.getPendingEvents()
+
+        if (!includeUsage && pendingEvents.isEmpty()) {
+            return Result.success(SyncResult(0, 0, 0, 0))
+        }
+
+        val payload = DeviceSyncRequest(
+            deviceId = config.deviceId,
+            usageLogs = usageLogs,
+            events = pendingEvents,
+        )
+
+        val result = api.syncDevice(payload)
+        if (result.isSuccess) {
+            queue.removeSentEvents(pendingEvents.size)
+            val timeStr = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
+            val summary = result.getOrThrow()
+            queue.lastSyncLabel =
+                "Synced at $timeStr (${summary.transactionsCreated} new, ${summary.transactionsMerged} merged)"
+        }
+        return result
+    }
+}
+
+class SyncWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val res = SyncManager.syncNow(applicationContext, includeUsage = true)
+        return if (res.isSuccess) Result.success() else Result.retry()
+    }
+}
+
+class EventOnlySyncWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val res = SyncManager.syncNow(applicationContext, includeUsage = false)
+        return if (res.isSuccess) Result.success() else Result.retry()
+    }
+}

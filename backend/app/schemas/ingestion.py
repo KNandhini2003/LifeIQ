@@ -1,0 +1,135 @@
+"""Pydantic request and response schemas for LifeIQ ingestion and analytics."""
+
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class UsageLogIn(BaseModel):
+    """Daily or hourly app usage record from Android UsageStatsManager."""
+
+    usage_date: date
+    hour_bucket: int = Field(default=-1, ge=-1, le=23)
+    package_name: str
+    app_label: str
+    duration_seconds: int = Field(ge=0)
+
+
+class DeviceEventIn(BaseModel):
+    """Single SMS or notification event captured by the Android companion app."""
+
+    source: Literal["SMS", "NOTIFICATION"]
+    sender_or_app: str
+    title: str | None = None
+    body: str
+    event_time: datetime
+
+
+class DeviceSyncRequest(BaseModel):
+    """Batched payload sent by the Android companion app."""
+
+    device_id: str
+    usage_logs: list[UsageLogIn] = Field(default_factory=list)
+    events: list[DeviceEventIn] = Field(default_factory=list)
+
+
+class NormalizedTransaction(BaseModel):
+    """Canonical transaction/order record produced by any ingestion parser."""
+
+    amount: Decimal
+    txn_type: Literal["DEBIT", "CREDIT"]
+    merchant_raw: str | None = None
+    merchant_clean: str
+    category: str = "Uncategorized"
+    payment_channel: str = "UPI"
+    upi_app: str | None = None
+    bank_name: str | None = None
+    account_last4: str | None = None
+    upi_ref_id: str | None = None
+    balance_after: Decimal | None = None
+    platform: str | None = None
+    order_ref: str | None = None
+    order_status: str | None = None
+    items_json: list[dict] | None = None
+    source: str
+    txn_time: datetime
+
+
+class TransactionOut(BaseModel):
+    """Serialized transaction/order item returned to dashboard clients."""
+
+    id: str
+    amount: Decimal
+    txn_type: str
+    merchant_clean: str
+    category: str
+    payment_channel: str
+    upi_app: str | None
+    bank_name: str | None
+    account_last4: str | None
+    upi_ref_id: str | None
+    platform: str | None
+    order_ref: str | None
+    order_status: str | None
+    items_json: list[dict] | None
+    sources: list[str]
+    txn_time: datetime
+    is_reconciled: bool
+
+    model_config = {"from_attributes": True}
+
+
+class SyncResponse(BaseModel):
+    """Summary returned after processing an Android or CSV ingestion batch."""
+
+    raw_logged: int
+    skipped_duplicates: int
+    skipped_filtered: int
+    transactions_created: int
+    transactions_merged: int
+    usage_logs_upserted: int
+
+
+class CategorySpend(BaseModel):
+    """Category breakdown item for analytics summary."""
+
+    category: str
+    total: Decimal
+
+
+class AppUsageSummary(BaseModel):
+    """Top app screen time summary item."""
+
+    app_label: str
+    app_category: str
+    total_seconds: int
+
+
+class AnalyticsSummary(BaseModel):
+    """High-level KPI summary powering the React overview dashboard."""
+
+    total_debit: Decimal
+    total_credit: Decimal
+    transaction_count: int
+    total_screen_time_seconds: int
+    category_breakdown: list[CategorySpend]
+    top_apps: list[AppUsageSummary]
+
+
+class SecretUpsertIn(BaseModel):
+    """Payload to store or update an encrypted integration secret."""
+
+    value: str = Field(min_length=1)
+
+
+class SecretStatusOut(BaseModel):
+    """Masked metadata for a stored secret (never exposes plaintext)."""
+
+    secret_key: str
+    hint: str
+    is_configured: bool = True
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}

@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">LifeIQ Companion</string>
+    <string name="notification_listener_label">LifeIQ Payment &amp; Order Listener</string>
+</resources>

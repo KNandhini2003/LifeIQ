@@ -1,0 +1,109 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: lifeiq-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lifeiq}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_DB: ${POSTGRES_DB:-lifeiq}
+    secrets:
+      - postgres_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lifeiq} -d ${POSTGRES_DB:-lifeiq}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+    container_name: lifeiq-backend
+    env_file:
+      - .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lifeiq}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-lifeiq}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      LIFEIQ_MASTER_KEY_FILE: /run/secrets/lifeiq_master_key
+    secrets:
+      - postgres_password
+      - lifeiq_master_key
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  airflow:
+    image: apache/airflow:2.10.4-python3.11
+    container_name: lifeiq-airflow
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        export AIRFLOW__DATABASE__SQL_ALCHEMY_CONN="postgresql+psycopg2://${POSTGRES_USER:-lifeiq}:$$(tr -d '\r\n' < /run/secrets/postgres_password)@postgres:5432/airflow"
+        exec /entrypoint standalone
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+      LIFEIQ_BACKEND_URL: http://backend:8000
+      LIFEIQ_API_KEY: ${LIFEIQ_API_KEY:-change-me-to-a-random-secret}
+    secrets:
+      - postgres_password
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./pipeline/dags:/opt/airflow/dags
+      - ./pipeline/logs:/opt/airflow/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend:
+    image: node:20-alpine
+    container_name: lifeiq-frontend
+    working_dir: /app
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0 --port 5173"
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
+    environment:
+      VITE_API_BASE_URL: http://localhost:8000
+    depends_on:
+      - backend
+
+  adminer:
+    image: adminer:4
+    container_name: lifeiq-adminer
+    ports:
+      - "8081:8080"
+    environment:
+      ADMINER_DEFAULT_SERVER: postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password.txt
+  lifeiq_master_key:
+    file: ./secrets/lifeiq_master_key.txt
+
+volumes:
+  postgres_data:
+  frontend_node_modules:

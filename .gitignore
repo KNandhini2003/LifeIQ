@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Environment & secrets
+.env
+*.pem
+credentials.json
+token.json
+secrets/*.txt
+secrets/*.key
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Airflow logs & local db
+pipeline/logs/
+*.db
+
+# Android
+android-companion/.gradle/
+android-companion/**/build/
+android-companion/build/
+android-companion/.idea/
+android-companion/.kotlin/
+android-companion/local.properties
+*.apk
+*.aab
+*.dex
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
