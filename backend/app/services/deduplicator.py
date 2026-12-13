@@ -23,16 +23,27 @@ def compute_payload_hash(source_type: str, payload: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def record_raw_if_new(db: Session, source_type: str, payload: dict) -> bool:
-    """Insert a raw event if unseen; return False if already ingested."""
+def record_raw_if_new(
+    db: Session,
+    source_type: str,
+    payload: dict,
+    parse_status: str = "PENDING",
+) -> RawIngestionLog | None:
+    """Insert a raw event if unseen; return None if already ingested."""
     ext_hash = compute_payload_hash(source_type, payload)
     existing = db.scalar(select(RawIngestionLog.id).where(RawIngestionLog.external_hash == ext_hash))
     if existing is not None:
-        return False
+        return None
 
-    db.add(RawIngestionLog(source_type=source_type, external_hash=ext_hash, raw_payload=payload))
+    row = RawIngestionLog(
+        source_type=source_type,
+        external_hash=ext_hash,
+        raw_payload=payload,
+        parse_status=parse_status,
+    )
+    db.add(row)
     db.flush()
-    return True
+    return row
 
 
 def _merchants_compatible(existing: Transaction, incoming: NormalizedTransaction) -> bool:

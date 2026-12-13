@@ -114,8 +114,91 @@ class AnalyticsSummary(BaseModel):
     total_credit: Decimal
     transaction_count: int
     total_screen_time_seconds: int
+    active_emi_count: int = 0
+    active_emi_monthly_total: Decimal = Decimal("0")
     category_breakdown: list[CategorySpend]
     top_apps: list[AppUsageSummary]
+
+
+class SubscriptionIn(BaseModel):
+    """Payload to create a subscription or EMI tracker entry."""
+
+    title: str = Field(min_length=1, max_length=255)
+    amount: Decimal = Field(gt=0)
+    billing_cycle: Literal["MONTHLY", "QUARTERLY", "YEARLY"] = "MONTHLY"
+    next_due_date: date | None = None
+    payment_source: str | None = None
+
+
+class SubscriptionOut(BaseModel):
+    """Serialized subscription/EMI item."""
+
+    id: str
+    title: str
+    amount: Decimal
+    billing_cycle: str
+    next_due_date: date | None
+    payment_source: str | None
+    status: str
+
+    model_config = {"from_attributes": True}
+
+
+class InventoryIn(BaseModel):
+    """Payload to create a household inventory / warranty item."""
+
+    item_name: str = Field(min_length=1, max_length=255)
+    purchase_date: date
+    warranty_expiry: date | None = None
+    transaction_id: str | None = None
+
+
+class InventoryOut(BaseModel):
+    """Serialized inventory/warranty record."""
+
+    id: str
+    transaction_id: str | None
+    item_name: str
+    purchase_date: date
+    warranty_expiry: date | None
+    invoice_path: str | None
+
+    model_config = {"from_attributes": True}
+
+
+class IntegrationsStatusOut(BaseModel):
+    """Live ingestion health & configured integration overview."""
+
+    sms_events_count: int
+    notification_events_count: int
+    csv_rows_count: int
+    usage_logs_count: int
+    unparsed_events_count: int = 0
+    last_device_sync_at: datetime | None
+    configured_secret_keys: list[str]
+
+
+class ReparseResponse(BaseModel):
+    """Summary returned after re-parsing stored raw ingestion logs."""
+
+    checked: int
+    parsed: int
+    transactions_created: int
+    transactions_merged: int
+    still_unparsed: int
+
+
+class AiAskIn(BaseModel):
+    """User question for the LifeIQ AI Assistant."""
+
+    question: str = Field(min_length=1, max_length=500)
+
+
+class AiAskOut(BaseModel):
+    """Grounded analytics response from PostgreSQL."""
+
+    answer: str
+    highlights: list[str] = Field(default_factory=list)
 
 
 class SecretUpsertIn(BaseModel):

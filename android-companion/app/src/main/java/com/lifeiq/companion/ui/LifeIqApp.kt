@@ -144,6 +144,22 @@ fun LifeIqApp(onRequestSmsPermission: () -> Unit) {
                                 isSyncing = false
                             }
                         },
+                        onFullSmsScan = {
+                            if (isSyncing) return@HomeScreen
+                            isSyncing = true
+                            statusMessage = "Scanning full SMS inbox & syncing in batches..."
+                            scope.launch {
+                                val res = SyncManager.syncNow(context, includeUsage = true, fullSmsBackfill = true)
+                                statusMessage = res.fold(
+                                    onSuccess = {
+                                        refreshSummary()
+                                        queue.lastSyncLabel
+                                    },
+                                    onFailure = { "Full SMS sync failed: ${it.message}" },
+                                )
+                                isSyncing = false
+                            }
+                        },
                     )
 
                     1 -> WebDashboardScreen(frontendUrl = config.frontendUrl)
@@ -171,6 +187,7 @@ private fun HomeScreen(
     onOpenUsageSettings: () -> Unit,
     onOpenNotifSettings: () -> Unit,
     onSyncNow: () -> Unit,
+    onFullSmsScan: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -214,6 +231,16 @@ private fun HomeScreen(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(if (isSyncing) "Syncing..." else "Sync Now to LifeIQ")
+        }
+
+        if (hasSms) {
+            OutlinedButton(
+                onClick = onFullSmsScan,
+                enabled = !isSyncing,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Scan & Sync All Historical SMS")
+            }
         }
 
         Spacer(modifier = Modifier.height(4.dp))

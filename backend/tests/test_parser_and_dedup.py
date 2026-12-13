@@ -15,7 +15,7 @@ from sqlalchemy import select  # noqa: E402
 
 from app.core.database import Base, SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models.tables import IntegrationSecret  # noqa: E402
+from app.models.tables import IntegrationSecret, RawIngestionLog  # noqa: E402
 from app.schemas.ingestion import DeviceEventIn  # noqa: E402
 from app.services.secrets_vault import get_secret  # noqa: E402
 from app.services.sms_parser import parse_device_event  # noqa: E402
@@ -164,3 +164,76 @@ def test_encrypted_secrets_vault_never_exposes_plaintext() -> None:
     assert list_res.status_code == 200
     assert len(list_res.json()) == 1
     assert raw_secret not in str(list_res.json())
+
+
+def test_demo_seed_subscriptions_inventory_and_ai_assistant() -> None:
+    client = TestClient(app)
+    seed_res = client.post("/api/v1/demo/seed")
+    assert seed_res.status_code == 200
+    assert seed_res.json()["status"] == "seeded"
+
+    summary = client.get("/api/v1/analytics/summary").json()
+    assert summary["transaction_count"] == 5
+    assert summary["active_emi_count"] == 3
+
+    ai_food = client.post("/api/v1/ai/ask", json={"question": "Why did my food spend spike?"}).json()
+    assert "Food Delivery" in ai_food["answer"]
+    assert len(ai_food["highlights"]) >= 1
+
+    ai_emi = client.post("/api/v1/ai/ask", json={"question": "Show active EMIs"}).json()
+    assert "3 active subscriptions" in ai_emi["answer"]
+
+    status = client.get("/api/v1/integrations/status").json()
+    assert "sms_events_count" in status
+
+
+def test_sbi_upi_sms_without_rs_prefix_parses() -> None:
+    sms_event = DeviceEventIn(
+        source="SMS",
+        sender_or_app="JD-SBIUPI",
+        body="Dear UPI user A/C X1234 debited by 250.0 on date 12Dec26 trf to ZOMATO Refno 434512890123.",
+        event_time=datetime(2026, 12, 12, 20, 15, tzinfo=timezone.utc),
+    )
+    parsed = parse_device_event(sms_event)
+    assert parsed is not None
+    assert parsed.amount == Decimal("250.0")
+    assert parsed.txn_type == "DEBIT"
+    assert parsed.bank_name == "SBI"
+    assert parsed.account_last4 == "1234"
+    assert parsed.merchant_clean == "Zomato"
+    assert parsed.upi_ref_id == "434512890123"
+
+
+def test_raw_first_stores_unparsed_and_reparse_processes_it() -> None:
+    client = TestClient(app)
+    payload = {
+        "device_id": "vivo-test",
+        "usage_logs": [],
+        "events": [
+            {
+                "source": "SMS",
+                "sender_or_app": "AIRTEL",
+                "body": "Your Airtel Fiber bill statement is generated for Rs.1179.00",
+                "event_time": "2026-12-13T10:00:00Z",
+            }
+        ],
+    }
+
+    res = client.post("/api/v1/ingest/device", json=payload, headers={"X-API-Key": "test-secret-key"})
+    assert res.status_code == 200
+    assert res.json()["raw_logged"] == 1
+    assert res.json()["transactions_created"] == 0
+
+    with SessionLocal() as db:
+        row = db.scalar(select(RawIngestionLog))
+        assert row is not None
+        assert row.parse_status == "UNPARSED"
+
+    status = client.get("/api/v1/integrations/status").json()
+    assert status["sms_events_count"] == 1
+    assert status["unparsed_events_count"] == 1
+
+    reparse_res = client.post("/api/v1/ingest/reparse")
+    assert reparse_res.status_code == 200
+    assert reparse_res.json()["checked"] == 1
+    assert reparse_res.json()["still_unparsed"] == 1

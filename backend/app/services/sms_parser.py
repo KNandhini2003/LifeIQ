@@ -20,10 +20,26 @@ OTP_OR_PROMO_KEYWORDS = (
 )
 
 AMOUNT_PATTERN = re.compile(r"(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d{1,2})?)", re.IGNORECASE)
-ACCOUNT_LAST4_PATTERN = re.compile(r"(?:a/c|acct|account|card)\s*(?:no\.?|ending|xx|\*+)?\s*[x*]*(\d{4})", re.IGNORECASE)
-UPI_REF_PATTERN = re.compile(r"(?:upi\s*ref(?:\s*no\.?)?|ref(?:\s*no\.?)?|utr)\s*[:#-]?\s*(\d{9,18})", re.IGNORECASE)
-BALANCE_PATTERN = re.compile(r"(?:bal(?:ance)?|avl\.?\s*bal)\s*(?:is|:)?\s*(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d{1,2})?)", re.IGNORECASE)
-TO_MERCHANT_PATTERN = re.compile(r"(?:to|at|for|towards)\s+([A-Za-z0-9@._*& -]{2,40}?)(?:\s+(?:on|ref|via|using|from|avl|bal)\b|[.\n]|$)", re.IGNORECASE)
+VERB_AMOUNT_PATTERN = re.compile(
+    r"(?:debited|credited|deducted|transferred|paid|sent|received|withdrawn|spent)\s+(?:by|for|of)?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+ACCOUNT_LAST4_PATTERN = re.compile(
+    r"(?:a/c|acct|account|card)\s*(?:no\.?|ending|xx|\*+)?\s*[x*]*(\d{4})",
+    re.IGNORECASE,
+)
+UPI_REF_PATTERN = re.compile(
+    r"(?:upi\s*ref(?:\s*no\.?)?|ref(?:\s*no\.?)?|refno|utr|rrn)\s*[:#-]?\s*(\d{9,18})",
+    re.IGNORECASE,
+)
+BALANCE_PATTERN = re.compile(
+    r"(?:bal(?:ance)?|avl\.?\s*bal)\s*(?:is|:)?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+TO_MERCHANT_PATTERN = re.compile(
+    r"(?:trf\s+to|to\s+vpa|to|at|for|towards)\s+([A-Za-z0-9@._*& -]{2,40}?)(?:\s+(?:on|date|ref|refno|via|using|from|avl|bal)\b|[.\n]|$)",
+    re.IGNORECASE,
+)
 
 BANK_SENDER_MAP: dict[str, str] = {
     "HDFC": "HDFC Bank",
@@ -31,6 +47,26 @@ BANK_SENDER_MAP: dict[str, str] = {
     "ICICI": "ICICI Bank",
     "AXIS": "Axis Bank",
     "KOTAK": "Kotak Bank",
+    "CANARA": "Canara Bank",
+    "CANBNK": "Canara Bank",
+    "PNB": "Punjab National Bank",
+    "UNION": "Union Bank",
+    "UBOI": "Union Bank",
+    "IOB": "Indian Overseas Bank",
+    "INDIAN": "Indian Bank",
+    "INDBNK": "Indian Bank",
+    "IDFC": "IDFC First Bank",
+    "INDUS": "IndusInd Bank",
+    "YESB": "Yes Bank",
+    "FED": "Federal Bank",
+    "BOB": "Bank of Baroda",
+    "BARODA": "Bank of Baroda",
+    "KVB": "Karur Vysya Bank",
+    "CITI": "Citibank",
+    "HSBC": "HSBC",
+    "AMEX": "American Express",
+    "AIRTEL": "Airtel Payments Bank",
+    "PAYTM": "Paytm Payments Bank",
 }
 
 UPI_APP_PACKAGE_MAP: dict[str, str] = {
@@ -39,8 +75,23 @@ UPI_APP_PACKAGE_MAP: dict[str, str] = {
     "net.one97.paytm": "Paytm",
 }
 
-DEBIT_HINTS = ("debited", "sent", "paid", "spent", "withdrawn", "purchase", "order confirmed", "placed")
-CREDIT_HINTS = ("credited", "received", "refunded", "deposited", "cashback")
+DEBIT_HINTS = (
+    "debited",
+    "deducted",
+    "sent",
+    "paid",
+    "spent",
+    "withdrawn",
+    "transferred",
+    "purchase",
+    "order confirmed",
+    "placed",
+    "charged",
+    "billed",
+    "auto-debit",
+    "dr.",
+)
+CREDIT_HINTS = ("credited", "received", "refunded", "deposited", "cashback", "reversed", "cr.")
 
 
 def is_otp_or_promo(text: str) -> bool:
@@ -79,9 +130,12 @@ def parse_device_event(event: DeviceEventIn) -> NormalizedTransaction | None:
     if not full_text or is_otp_or_promo(full_text):
         return None
 
-    amount_match = AMOUNT_PATTERN.search(full_text)
     txn_type = _detect_txn_type(full_text)
-    if not amount_match or not txn_type:
+    if not txn_type:
+        return None
+
+    amount_match = AMOUNT_PATTERN.search(full_text) or VERB_AMOUNT_PATTERN.search(full_text)
+    if not amount_match:
         return None
 
     amount = _parse_decimal(amount_match.group(1))
@@ -103,7 +157,7 @@ def parse_device_event(event: DeviceEventIn) -> NormalizedTransaction | None:
     return NormalizedTransaction(
         amount=amount,
         txn_type=txn_type,  # type: ignore[arg-type]
-        merchant_raw=merchant_raw,
+        merchant_raw=merchant_raw[:255],
         merchant_clean=merchant_clean,
         category=category,
         payment_channel=channel,

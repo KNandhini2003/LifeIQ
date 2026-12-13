@@ -17,8 +17,10 @@ import com.lifeiq.companion.data.DeviceSyncRequest
 import com.lifeiq.companion.data.LifeIqApiClient
 import com.lifeiq.companion.data.LocalQueueStore
 import com.lifeiq.companion.data.SyncResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
@@ -26,6 +28,7 @@ import java.util.concurrent.TimeUnit
 object SyncManager {
     private const val PERIODIC_WORK_NAME = "lifeiq_periodic_sync"
     private const val EVENT_WORK_NAME = "lifeiq_debounced_event_sync"
+    private const val BATCH_SIZE = 150
     private val syncMutex = Mutex()
 
     fun schedulePeriodicSync(context: Context) {
@@ -65,36 +68,63 @@ object SyncManager {
         )
     }
 
-    suspend fun syncNow(context: Context, includeUsage: Boolean = true): Result<SyncResult> = syncMutex.withLock {
+    suspend fun syncNow(
+        context: Context,
+        includeUsage: Boolean = true,
+        fullSmsBackfill: Boolean = false,
+    ): Result<SyncResult> = syncMutex.withLock {
         val config = AppConfigStore(context)
         val queue = LocalQueueStore(context)
         val api = LifeIqApiClient(config)
 
-        if (includeUsage) {
-            SmsCollector.collectNewInboxSms(context, queue)
+        val usageLogs = withContext(Dispatchers.IO) {
+            if (includeUsage || fullSmsBackfill) {
+                SmsCollector.collectNewInboxSms(context, queue, fullScan = fullSmsBackfill)
+            }
+            if (includeUsage) UsageTracker.collectTodayUsage(context) else emptyList()
         }
-        val usageLogs = if (includeUsage) UsageTracker.collectTodayUsage(context) else emptyList()
-        val pendingEvents = queue.getPendingEvents()
 
-        if (!includeUsage && pendingEvents.isEmpty()) {
+        val initialPending = queue.getPendingEvents()
+        if (!includeUsage && !fullSmsBackfill && initialPending.isEmpty()) {
             return Result.success(SyncResult(0, 0, 0, 0))
         }
 
-        val payload = DeviceSyncRequest(
-            deviceId = config.deviceId,
-            usageLogs = usageLogs,
-            events = pendingEvents,
-        )
+        var totalRaw = 0
+        var totalCreated = 0
+        var totalMerged = 0
+        var totalUsage = 0
+        var sendUsage = includeUsage
 
-        val result = api.syncDevice(payload)
-        if (result.isSuccess) {
-            queue.removeSentEvents(pendingEvents.size)
-            val timeStr = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
-            val summary = result.getOrThrow()
-            queue.lastSyncLabel =
-                "Synced at $timeStr (${summary.transactionsCreated} new, ${summary.transactionsMerged} merged)"
-        }
-        return result
+        // Upload pending events in safe chunks of BATCH_SIZE so huge historical backfills never time out.
+        do {
+            val batch = queue.getPendingEvents().take(BATCH_SIZE)
+            if (batch.isEmpty() && !sendUsage) break
+
+            val payload = DeviceSyncRequest(
+                deviceId = config.deviceId,
+                usageLogs = if (sendUsage) usageLogs else emptyList(),
+                events = batch,
+            )
+
+            val res = api.syncDevice(payload)
+            if (res.isFailure) {
+                return res
+            }
+
+            val summary = res.getOrThrow()
+            totalRaw += summary.rawLogged
+            totalCreated += summary.transactionsCreated
+            totalMerged += summary.transactionsMerged
+            totalUsage += summary.usageLogsUpserted
+
+            queue.removeSentEvents(batch.size)
+            sendUsage = false
+        } while (queue.getPendingEvents().isNotEmpty())
+
+        val timeStr = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
+        queue.lastSyncLabel =
+            "Synced at $timeStr ($totalCreated new, $totalMerged merged)"
+        return Result.success(SyncResult(totalRaw, totalCreated, totalMerged, totalUsage))
     }
 }
 

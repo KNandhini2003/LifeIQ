@@ -1,5 +1,45 @@
-import { ChangeEvent, useEffect, useState } from "react";
-import { AnalyticsSummary, fetchSummary, fetchTransactions, TransactionItem, uploadCsvStatement } from "./api";
+import { ChangeEvent, FormEvent, useEffect, useState } from "react";
+import {
+  addInventoryItem,
+  addSubscription,
+  AnalyticsSummary,
+  API_BASE,
+  askAssistant,
+  deleteSecret,
+  fetchIntegrationsStatus,
+  fetchInventory,
+  fetchSecrets,
+  fetchSubscriptions,
+  fetchSummary,
+  fetchTransactions,
+  IntegrationsStatus,
+  InventoryItem,
+  reparseRawLogs,
+  saveSecret,
+  SecretStatus,
+  seedDemoData,
+  SubscriptionItem,
+  TransactionItem,
+  uploadCsvStatement,
+} from "./api";
+
+type TabId = "overview" | "finances" | "orders" | "screentime" | "subscriptions" | "inventory" | "settings";
+
+interface ChatMessage {
+  role: "user" | "ai";
+  text: string;
+  highlights?: string[];
+}
+
+const CHART_COLORS = ["#10b981", "#06b6d4", "#8b5cf6", "#f59e0b", "#ec4899", "#64748b"];
+
+const SECRET_FIELDS = [
+  { key: "gmail_client_id", label: "Gmail OAuth Client ID", placeholder: "xxxx.apps.googleusercontent.com" },
+  { key: "gmail_client_secret", label: "Gmail OAuth Client Secret", placeholder: "GOCSPX-..." },
+  { key: "gmail_refresh_token", label: "Gmail OAuth Refresh Token", placeholder: "1//0g..." },
+  { key: "bank_pdf_password", label: "Bank Statement PDF Password", placeholder: "e.g., Customer ID / DOB" },
+  { key: "gemini_api_key", label: "Gemini API Key (Optional AI)", placeholder: "AIza..." },
+];
 
 function formatDuration(seconds: number): string {
   const hrs = Math.floor(seconds / 3600);
@@ -7,173 +47,663 @@ function formatDuration(seconds: number): string {
   return hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
 }
 
+function daysUntil(dateStr: string | null): number | null {
+  if (!dateStr) return null;
+  const target = new Date(dateStr).getTime();
+  const today = new Date().setHours(0, 0, 0, 0);
+  return Math.ceil((target - today) / (1000 * 60 * 60 * 24));
+}
+
+function CategoryDonut({ items }: { items: { category: string; total: string }[] }) {
+  const totalSum = items.reduce((acc, i) => acc + Number(i.total), 0);
+  if (!items.length || totalSum <= 0) {
+    return <p style={{ color: "var(--muted)" }}>No spending data yet. Sync your phone, or open Settings to upload a CSV or load demo data.</p>;
+  }
+
+  let offset = 0;
+  const radius = 52;
+  const circumference = 2 * Math.PI * radius;
+
+  return (
+    <div className="donut-wrap">
+      <svg width="140" height="140" viewBox="0 0 140 140">
+        <circle cx="70" cy="70" r={radius} fill="none" stroke="#1e293b" strokeWidth="18" />
+        {items.map((item, idx) => {
+          const val = Number(item.total);
+          const fraction = val / totalSum;
+          const dash = fraction * circumference;
+          const circle = (
+            <circle
+              key={item.category}
+              cx="70"
+              cy="70"
+              r={radius}
+              fill="none"
+              stroke={CHART_COLORS[idx % CHART_COLORS.length]}
+              strokeWidth="18"
+              strokeDasharray={`${dash} ${circumference - dash}`}
+              strokeDashoffset={-offset}
+              transform="rotate(-90 70 70)"
+            />
+          );
+          offset += dash;
+          return circle;
+        })}
+      </svg>
+      <div className="legend-list">
+        {items.map((item, idx) => {
+          const pct = Math.round((Number(item.total) / totalSum) * 100);
+          return (
+            <div className="legend-item" key={item.category}>
+              <span>
+                <span className="dot" style={{ background: CHART_COLORS[idx % CHART_COLORS.length] }} />
+                {item.category}
+              </span>
+              <strong>
+                {pct}% (₹{Number(item.total).toLocaleString("en-IN")})
+              </strong>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
+  const [activeTab, setActiveTab] = useState<TabId>("overview");
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
   const [transactions, setTransactions] = useState<TransactionItem[]>([]);
-  const [statusMsg, setStatusMsg] = useState<string>("");
+  const [subscriptions, setSubscriptions] = useState<SubscriptionItem[]>([]);
+  const [inventory, setInventory] = useState<InventoryItem[]>([]);
+  const [integrations, setIntegrations] = useState<IntegrationsStatus | null>(null);
+  const [banner, setBanner] = useState<string>("");
 
-  const loadDashboard = async () => {
+  // AI Assistant state
+  const [aiInput, setAiInput] = useState("");
+  const [aiMessages, setAiMessages] = useState<ChatMessage[]>([
+    {
+      role: "ai",
+      text: "Ask me about your spending, food orders, screen time, upcoming EMIs, or warranties.",
+    },
+  ]);
+
+  // Subscription & Inventory form states
+  const [subTitle, setSubTitle] = useState("");
+  const [subAmount, setSubAmount] = useState("");
+  const [subDue, setSubDue] = useState("");
+  const [invName, setInvName] = useState("");
+  const [invPurchase, setInvPurchase] = useState("");
+  const [invExpiry, setInvExpiry] = useState("");
+
+  // Settings / Encrypted Vault states
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem("lifeiq_api_key") ?? "");
+  const [secrets, setSecrets] = useState<SecretStatus[]>([]);
+  const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
+
+  const loadAll = async () => {
     try {
-      const [sumData, txnData] = await Promise.all([fetchSummary(), fetchTransactions()]);
+      const [sumData, txnData, subData, invData, intData] = await Promise.all([
+        fetchSummary(),
+        fetchTransactions(100),
+        fetchSubscriptions(),
+        fetchInventory(),
+        fetchIntegrationsStatus(),
+      ]);
       setSummary(sumData);
       setTransactions(txnData);
+      setSubscriptions(subData);
+      setInventory(invData);
+      setIntegrations(intData);
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Backend unreachable");
+      setBanner(err instanceof Error ? err.message : "Backend unreachable");
     }
   };
 
   useEffect(() => {
-    void loadDashboard();
+    void loadAll();
   }, []);
+
+  const loadVaultSecrets = async (keyToUse: string) => {
+    if (!keyToUse.trim()) return;
+    try {
+      const list = await fetchSecrets(keyToUse.trim());
+      setSecrets(list);
+      localStorage.setItem("lifeiq_api_key", keyToUse.trim());
+      setBanner("Encrypted vault unlocked.");
+    } catch {
+      setBanner("Invalid X-API-Key — check LIFEIQ_API_KEY in .env.");
+    }
+  };
 
   const handleCsvUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
       const res = await uploadCsvStatement(file);
-      setStatusMsg(`Imported CSV: ${res.transactions_created} new, ${res.transactions_merged} merged.`);
-      await loadDashboard();
+      setBanner(`Imported CSV: ${res.transactions_created} new, ${res.transactions_merged} merged.`);
+      await loadAll();
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Upload failed");
+      setBanner(err instanceof Error ? err.message : "CSV upload failed");
     }
   };
 
-  const maxCategory = Math.max(
-    1,
-    ...(summary?.category_breakdown.map((c) => Number(c.total)) ?? [1])
-  );
-  const maxAppSeconds = Math.max(
-    1,
-    ...(summary?.top_apps.map((a) => a.total_seconds) ?? [1])
-  );
+  const handleSeedDemo = async () => {
+    const res = await seedDemoData();
+    setBanner(res.status === "seeded" ? "Sample LifeIQ data loaded!" : "Database already has records.");
+    await loadAll();
+  };
+
+  const handleAskAi = async (questionText: string) => {
+    const q = questionText.trim();
+    if (!q) return;
+    setAiMessages((prev) => [...prev, { role: "user", text: q }]);
+    setAiInput("");
+    try {
+      const res = await askAssistant(q);
+      setAiMessages((prev) => [...prev, { role: "ai", text: res.answer, highlights: res.highlights }]);
+    } catch {
+      setAiMessages((prev) => [...prev, { role: "ai", text: "Unable to query LifeIQ AI right now." }]);
+    }
+  };
+
+  const handleAddSubscription = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!subTitle || !subAmount) return;
+    await addSubscription({
+      title: subTitle,
+      amount: Number(subAmount),
+      billing_cycle: "MONTHLY",
+      next_due_date: subDue || undefined,
+    });
+    setSubTitle("");
+    setSubAmount("");
+    setSubDue("");
+    await loadAll();
+  };
+
+  const handleAddInventory = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!invName || !invPurchase) return;
+    await addInventoryItem({
+      item_name: invName,
+      purchase_date: invPurchase,
+      warranty_expiry: invExpiry || undefined,
+    });
+    setInvName("");
+    setInvPurchase("");
+    setInvExpiry("");
+    await loadAll();
+  };
+
+  const orders = transactions.filter((t) => Boolean(t.platform));
+  const maxAppSeconds = Math.max(1, ...(summary?.top_apps.map((a) => a.total_seconds) ?? [1]));
 
   return (
-    <div className="container">
-      <header className="header">
-        <div>
-          <h1 style={{ margin: 0 }}>LifeIQ</h1>
-          <span style={{ color: "var(--muted)", fontSize: "0.9rem" }}>
-            Personal Life, Finance & Screen-Time Intelligence
-          </span>
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <h1 className="brand-title">LifeIQ</h1>
+          <span className="pill-beta">PERSONAL</span>
         </div>
-        <label className="btn">
-          Upload Historical CSV
-          <input type="file" accept=".csv" onChange={handleCsvUpload} hidden />
-        </label>
+
+        <nav className="nav-tabs">
+          {(
+            [
+              ["overview", "Overview"],
+              ["finances", "Finances"],
+              ["orders", "Orders"],
+              ["screentime", "Screen Time"],
+              ["subscriptions", "Subscriptions & EMIs"],
+              ["inventory", "Inventory"],
+              ["settings", "Settings (Gmail & SMS)"],
+            ] as [TabId, string][]
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              className={`nav-tab ${activeTab === id ? "active" : ""}`}
+              onClick={() => setActiveTab(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
       </header>
 
-      {statusMsg && (
-        <div className="card" style={{ marginBottom: 16, borderColor: "var(--accent)" }}>
-          {statusMsg}
+      {banner && (
+        <div className="card" style={{ marginBottom: 14, borderColor: "var(--accent)", display: "flex", justifyContent: "space-between" }}>
+          <span>{banner}</span>
+          <button className="btn-secondary" style={{ padding: "2px 8px" }} onClick={() => setBanner("")}>
+            Dismiss
+          </button>
         </div>
       )}
 
-      <section className="kpi-grid">
-        <div className="card">
-          <div className="kpi-label">Total Spend (Debit)</div>
-          <div className="kpi-value">₹{Number(summary?.total_debit ?? 0).toLocaleString("en-IN")}</div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">Total Credits</div>
-          <div className="kpi-value">₹{Number(summary?.total_credit ?? 0).toLocaleString("en-IN")}</div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">Consolidated Transactions</div>
-          <div className="kpi-value">{summary?.transaction_count ?? 0}</div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">Tracked Screen Time</div>
-          <div className="kpi-value">{formatDuration(summary?.total_screen_time_seconds ?? 0)}</div>
-        </div>
-      </section>
-
-      <section className="two-col">
-        <div className="card">
-          <h3 style={{ marginTop: 0 }}>Spending by Category</h3>
-          {summary?.category_breakdown.length ? (
-            summary.category_breakdown.map((item) => (
-              <div className="bar-row" key={item.category}>
-                <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span>{item.category}</span>
-                  <strong>₹{Number(item.total).toLocaleString("en-IN")}</strong>
-                </div>
-                <div className="bar-track">
-                  <div
-                    className="bar-fill"
-                    style={{ width: `${(Number(item.total) / maxCategory) * 100}%` }}
-                  />
-                </div>
+      {activeTab === "overview" && (
+        <div className="overview-layout">
+          <div>
+            <section className="kpi-grid">
+              <div className="card">
+                <div className="kpi-label">Total Spend (Debit)</div>
+                <div className="kpi-value">₹{Number(summary?.total_debit ?? 0).toLocaleString("en-IN")}</div>
+                <div className="kpi-sub">Credits: ₹{Number(summary?.total_credit ?? 0).toLocaleString("en-IN")}</div>
               </div>
-            ))
-          ) : (
-            <p style={{ color: "var(--muted)" }}>No spending data yet.</p>
-          )}
-        </div>
+              <div className="card">
+                <div className="kpi-label">Tracked Screen Time</div>
+                <div className="kpi-value">{formatDuration(summary?.total_screen_time_seconds ?? 0)}</div>
+                <div className="kpi-sub">{summary?.top_apps.length ?? 0} tracked apps</div>
+              </div>
+              <div className="card">
+                <div className="kpi-label">Active EMIs & Bills</div>
+                <div className="kpi-value">
+                  {summary?.active_emi_count ?? 0} · ₹{Number(summary?.active_emi_monthly_total ?? 0).toLocaleString("en-IN")}
+                </div>
+                <div className="kpi-sub">Recurring monthly</div>
+              </div>
+              <div className="card">
+                <div className="kpi-label">Consolidated Records</div>
+                <div className="kpi-value">{summary?.transaction_count ?? 0}</div>
+                <div className="kpi-sub">{orders.length} platform orders</div>
+              </div>
+            </section>
 
-        <div className="card">
-          <h3 style={{ marginTop: 0 }}>Top App Screen Time</h3>
+            <section className="two-col">
+              <div className="card">
+                <h3 style={{ marginTop: 0 }}>Spending by Category</h3>
+                <CategoryDonut items={summary?.category_breakdown ?? []} />
+              </div>
+
+              <div className="card">
+                <h3 style={{ marginTop: 0 }}>App Screen Time</h3>
+                {summary?.top_apps.length ? (
+                  summary.top_apps.map((app) => (
+                    <div className="bar-row" key={app.app_label}>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.86rem" }}>
+                        <span>{app.app_label}</span>
+                        <strong>{formatDuration(app.total_seconds)}</strong>
+                      </div>
+                      <div className="bar-track">
+                        <div className="bar-fill" style={{ width: `${(app.total_seconds / maxAppSeconds) * 100}%` }} />
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <p style={{ color: "var(--muted)" }}>Sync the Android companion app to view usage.</p>
+                )}
+              </div>
+            </section>
+
+            <section className="two-col">
+              <div className="card">
+                <h3 style={{ marginTop: 0 }}>Recent Consolidated Orders</h3>
+                {orders.slice(0, 5).map((o) => (
+                  <div className="list-item" key={o.id}>
+                    <div>
+                      <strong>{o.platform}</strong>{" "}
+                      <span style={{ color: "var(--muted)" }}>· {o.category}</span>
+                    </div>
+                    <strong>₹{Number(o.amount).toLocaleString("en-IN")}</strong>
+                  </div>
+                ))}
+                {!orders.length && <p style={{ color: "var(--muted)" }}>No platform orders yet.</p>}
+              </div>
+
+              <div className="card">
+                <h3 style={{ marginTop: 0 }}>Upcoming Bills & Warranties</h3>
+                {subscriptions.slice(0, 3).map((s) => {
+                  const days = daysUntil(s.next_due_date);
+                  return (
+                    <div className="list-item" key={s.id}>
+                      <div>
+                        <strong>{s.title}</strong>
+                        <div style={{ fontSize: "0.78rem", color: "var(--muted)" }}>
+                          ₹{Number(s.amount).toLocaleString("en-IN")} · {s.payment_source || s.billing_cycle}
+                        </div>
+                      </div>
+                      <span className={`badge ${days !== null && days <= 5 ? "badge-warn" : ""}`}>
+                        {days !== null ? `Due in ${days}d` : s.billing_cycle}
+                      </span>
+                    </div>
+                  );
+                })}
+                {inventory.slice(0, 2).map((i) => {
+                  const days = daysUntil(i.warranty_expiry);
+                  return (
+                    <div className="list-item" key={i.id}>
+                      <div>
+                        <strong>{i.item_name}</strong>
+                        <div style={{ fontSize: "0.78rem", color: "var(--muted)" }}>Warranty tracking</div>
+                      </div>
+                      <span className={`badge ${days !== null && days <= 30 ? "badge-warn" : "badge-cyan"}`}>
+                        {days !== null ? `Expires in ${days}d` : "Active"}
+                      </span>
+                    </div>
+                  );
+                })}
+                {!subscriptions.length && !inventory.length && (
+                  <p style={{ color: "var(--muted)" }}>Add bills or warranties in their tabs.</p>
+                )}
+              </div>
+            </section>
+          </div>
+
+          <aside className="card ai-panel">
+            <div>
+              <h3 style={{ margin: "0 0 4px" }}>LifeIQ AI Assistant</h3>
+              <span style={{ fontSize: "0.78rem", color: "var(--accent)" }}>● Grounded on live PostgreSQL</span>
+            </div>
+
+            <div className="chip-row">
+              {["Food spend?", "Screen time?", "Active EMIs?", "Warranties?"].map((q) => (
+                <button key={q} className="chip" onClick={() => void handleAskAi(q)}>
+                  {q}
+                </button>
+              ))}
+            </div>
+
+            <div className="ai-messages">
+              {aiMessages.map((msg, i) => (
+                <div key={i} className={msg.role === "user" ? "bubble-user" : "bubble-ai"}>
+                  <div>{msg.text}</div>
+                  {msg.highlights && msg.highlights.length > 0 && (
+                    <ul style={{ margin: "6px 0 0", paddingLeft: 18, color: "var(--muted)" }}>
+                      {msg.highlights.map((h) => (
+                        <li key={h}>{h}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <form
+              className="input-row"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleAskAi(aiInput);
+              }}
+            >
+              <input
+                value={aiInput}
+                onChange={(e) => setAiInput(e.target.value)}
+                placeholder="Ask LifeIQ..."
+              />
+              <button type="submit" className="btn">
+                Ask
+              </button>
+            </form>
+          </aside>
+        </div>
+      )}
+
+      {(activeTab === "finances" || activeTab === "orders") && (
+        <section className="card" style={{ overflowX: "auto" }}>
+          <h3 style={{ marginTop: 0 }}>
+            {activeTab === "orders" ? "Consolidated Food & Shopping Orders" : "All Consolidated Transactions"}
+          </h3>
+          <table>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Merchant / Platform</th>
+                <th>Category</th>
+                <th>Channel</th>
+                <th>Sources</th>
+                <th>Amount</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(activeTab === "orders" ? orders : transactions).map((t) => (
+                <tr key={t.id}>
+                  <td>{new Date(t.txn_time).toLocaleString("en-IN")}</td>
+                  <td>
+                    <strong>{t.merchant_clean}</strong>
+                    {t.platform && <span style={{ color: "var(--muted)" }}> ({t.platform})</span>}
+                  </td>
+                  <td>{t.category}</td>
+                  <td>{t.upi_app || t.payment_channel}</td>
+                  <td>
+                    <span className="badge">{t.sources.join(" + ")}</span>
+                  </td>
+                  <td style={{ color: t.txn_type === "CREDIT" ? "var(--accent)" : "var(--text)" }}>
+                    {t.txn_type === "CREDIT" ? "+" : "-"}₹{Number(t.amount).toLocaleString("en-IN")}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {activeTab === "screentime" && (
+        <section className="card">
+          <h3 style={{ marginTop: 0 }}>Android Screen Time Breakdown</h3>
           {summary?.top_apps.length ? (
             summary.top_apps.map((app) => (
               <div className="bar-row" key={app.app_label}>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span>{app.app_label}</span>
+                  <span>
+                    <strong>{app.app_label}</strong>{" "}
+                    <span className="badge badge-cyan">{app.app_category}</span>
+                  </span>
                   <strong>{formatDuration(app.total_seconds)}</strong>
                 </div>
                 <div className="bar-track">
-                  <div
-                    className="bar-fill"
-                    style={{ width: `${(app.total_seconds / maxAppSeconds) * 100}%` }}
-                  />
+                  <div className="bar-fill" style={{ width: `${(app.total_seconds / maxAppSeconds) * 100}%` }} />
                 </div>
               </div>
             ))
           ) : (
-            <p style={{ color: "var(--muted)" }}>Sync the Android companion app to view usage.</p>
+            <p style={{ color: "var(--muted)" }}>No usage logs synced yet.</p>
           )}
-        </div>
-      </section>
+        </section>
+      )}
 
-      <section className="card" style={{ overflowX: "auto" }}>
-        <h3 style={{ marginTop: 0 }}>Recent Consolidated Transactions & Orders</h3>
-        <table>
-          <thead>
-            <tr>
-              <th>Date</th>
-              <th>Merchant / Platform</th>
-              <th>Category</th>
-              <th>Channel</th>
-              <th>Sources</th>
-              <th>Amount</th>
-            </tr>
-          </thead>
-          <tbody>
-            {transactions.map((t) => (
-              <tr key={t.id}>
-                <td>{new Date(t.txn_time).toLocaleDateString("en-IN")}</td>
-                <td>
-                  <strong>{t.merchant_clean}</strong>
-                  {t.platform && <span style={{ color: "var(--muted)" }}> ({t.platform})</span>}
-                </td>
-                <td>{t.category}</td>
-                <td>{t.payment_channel}</td>
-                <td>
-                  <span className="badge">{t.sources.join(" + ")}</span>
-                </td>
-                <td style={{ color: t.txn_type === "CREDIT" ? "var(--accent)" : "var(--text)" }}>
-                  {t.txn_type === "CREDIT" ? "+" : "-"}₹{Number(t.amount).toLocaleString("en-IN")}
-                </td>
-              </tr>
-            ))}
-            {!transactions.length && (
-              <tr>
-                <td colSpan={6} style={{ color: "var(--muted)" }}>
-                  No transactions yet. Sync Android SMS/Notifications or upload a CSV statement.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </section>
+      {activeTab === "subscriptions" && (
+        <section className="card">
+          <h3 style={{ marginTop: 0 }}>Subscriptions & EMIs</h3>
+          <form className="form-grid" onSubmit={handleAddSubscription}>
+            <input placeholder="Title (e.g., Airtel Fiber)" value={subTitle} onChange={(e) => setSubTitle(e.target.value)} />
+            <input type="number" placeholder="Amount (₹)" value={subAmount} onChange={(e) => setSubAmount(e.target.value)} />
+            <input type="date" value={subDue} onChange={(e) => setSubDue(e.target.value)} />
+            <button type="submit" className="btn">Add Subscription / EMI</button>
+          </form>
+          {subscriptions.map((s) => (
+            <div className="list-item" key={s.id}>
+              <div>
+                <strong>{s.title}</strong> · <span style={{ color: "var(--muted)" }}>{s.billing_cycle}</span>
+              </div>
+              <div>
+                <strong>₹{Number(s.amount).toLocaleString("en-IN")}</strong>{" "}
+                {s.next_due_date && <span className="badge">Due {s.next_due_date}</span>}
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {activeTab === "inventory" && (
+        <section className="card">
+          <h3 style={{ marginTop: 0 }}>Household Inventory & Warranty Vault</h3>
+          <form className="form-grid" onSubmit={handleAddInventory}>
+            <input placeholder="Item Name (e.g., MacBook Air)" value={invName} onChange={(e) => setInvName(e.target.value)} />
+            <input type="date" title="Purchase Date" value={invPurchase} onChange={(e) => setInvPurchase(e.target.value)} />
+            <input type="date" title="Warranty Expiry" value={invExpiry} onChange={(e) => setInvExpiry(e.target.value)} />
+            <button type="submit" className="btn">Add Item</button>
+          </form>
+          {inventory.map((i) => (
+            <div className="list-item" key={i.id}>
+              <div>
+                <strong>{i.item_name}</strong>{" "}
+                <span style={{ color: "var(--muted)" }}>· Purchased {i.purchase_date}</span>
+              </div>
+              <span className="badge badge-cyan">
+                {i.warranty_expiry ? `Warranty until ${i.warranty_expiry}` : "No expiry"}
+              </span>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {activeTab === "settings" && (
+        <div className="two-col">
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <section className="card">
+              <h3 style={{ marginTop: 0 }}>Data Import &amp; Demo Tools</h3>
+              <p style={{ color: "var(--muted)", fontSize: "0.86rem" }}>
+                Upload historical bank CSV statements for backfill, or load sample data while exploring the dashboard.
+              </p>
+              <div className="actions-row" style={{ marginBottom: 12 }}>
+                <label className="btn">
+                  Upload Historical CSV
+                  <input type="file" accept=".csv" onChange={handleCsvUpload} hidden />
+                </label>
+                <button
+                  className="btn-secondary"
+                  onClick={async () => {
+                    const res = await reparseRawLogs();
+                    setBanner(
+                      `Re-parsed ${res.checked} raw logs: ${res.transactions_created} new, ` +
+                        `${res.transactions_merged} merged, ${res.still_unparsed} unparsed.`
+                    );
+                    await loadAll();
+                  }}
+                >
+                  Re-parse Raw Logs
+                </button>
+                {(summary?.transaction_count ?? 0) === 0 && (
+                  <button className="btn-secondary" onClick={handleSeedDemo}>
+                    Load Demo Data
+                  </button>
+                )}
+              </div>
+              <div className="list-item">
+                <span>CSV Rows Imported</span>
+                <span className="badge">{integrations?.csv_rows_count ?? 0}</span>
+              </div>
+              <div className="list-item">
+                <span>Unparsed Raw Events</span>
+                <span className={`badge ${(integrations?.unparsed_events_count ?? 0) > 0 ? "badge-warn" : ""}`}>
+                  {integrations?.unparsed_events_count ?? 0}
+                </span>
+              </div>
+            </section>
+
+            <section className="card">
+              <h3 style={{ marginTop: 0 }}>Android SMS &amp; Companion Status</h3>
+            <p style={{ color: "var(--muted)", fontSize: "0.86rem" }}>
+              SMS, UPI Notifications, and App Usage are configured inside the <strong>LifeIQ Companion</strong> Android app.
+              Point your Android app Settings tab to:
+            </p>
+            <div
+              className="card"
+              style={{
+                background: "#0b1220",
+                marginBottom: 14,
+                fontFamily: "monospace",
+                fontSize: "0.82rem",
+                wordBreak: "break-all",
+              }}
+            >
+              {API_BASE}/api/v1/ingest/device
+            </div>
+            <div className="list-item">
+              <span>Bank SMS Events Synced</span>
+              <span className="badge">{integrations?.sms_events_count ?? 0}</span>
+            </div>
+            <div className="list-item">
+              <span>Payment Notifications Synced</span>
+              <span className="badge">{integrations?.notification_events_count ?? 0}</span>
+            </div>
+            <div className="list-item">
+              <span>Screen-Time Log Entries</span>
+              <span className="badge badge-cyan">{integrations?.usage_logs_count ?? 0}</span>
+            </div>
+            <div className="list-item">
+              <span>Last Ingestion Timestamp</span>
+              <span style={{ color: "var(--muted)", fontSize: "0.84rem" }}>
+                {integrations?.last_device_sync_at
+                  ? new Date(integrations.last_device_sync_at).toLocaleString("en-IN")
+                  : "Waiting for first sync"}
+              </span>
+            </div>
+          </section>
+          </div>
+
+          <section className="card">
+            <h3 style={{ marginTop: 0 }}>Gmail, Bank PDF & AI Credentials (Encrypted Vault)</h3>
+            <p style={{ color: "var(--muted)", fontSize: "0.84rem" }}>
+              Credentials saved here are encrypted with Fernet in PostgreSQL (`integration_secrets`). Enter your{" "}
+              <code>LIFEIQ_API_KEY</code> to unlock saving/managing secrets.
+            </p>
+            <div className="input-row" style={{ marginBottom: 16 }}>
+              <input
+                type="password"
+                placeholder="Enter LIFEIQ_API_KEY (default: change-me-to-a-random-secret)"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+              />
+              <button className="btn" onClick={() => void loadVaultSecrets(apiKey)}>
+                Unlock Vault
+              </button>
+            </div>
+
+            {SECRET_FIELDS.map((field) => {
+              const saved = secrets.find((s) => s.secret_key === field.key);
+              const isConfigured = saved || integrations?.configured_secret_keys.includes(field.key);
+              return (
+                <div key={field.key} style={{ marginBottom: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4, fontSize: "0.84rem" }}>
+                    <span>{field.label}</span>
+                    {isConfigured && (
+                      <span className="badge">{saved ? saved.hint : "configured"}</span>
+                    )}
+                  </div>
+                  <div className="input-row">
+                    <input
+                      type="password"
+                      placeholder={field.placeholder}
+                      value={secretInputs[field.key] ?? ""}
+                      onChange={(e) =>
+                        setSecretInputs((prev) => ({ ...prev, [field.key]: e.target.value }))
+                      }
+                    />
+                    <button
+                      className="btn-secondary"
+                      onClick={async () => {
+                        const val = secretInputs[field.key];
+                        if (!apiKey || !val) return;
+                        try {
+                          await saveSecret(apiKey, field.key, val);
+                          setSecretInputs((prev) => ({ ...prev, [field.key]: "" }));
+                          await loadVaultSecrets(apiKey);
+                          await loadAll();
+                        } catch (err) {
+                          setBanner(err instanceof Error ? err.message : "Failed to save secret");
+                        }
+                      }}
+                    >
+                      Save
+                    </button>
+                    {isConfigured && apiKey && (
+                      <button
+                        className="btn-danger"
+                        onClick={async () => {
+                          await deleteSecret(apiKey, field.key);
+                          await loadVaultSecrets(apiKey);
+                          await loadAll();
+                        }}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+        </div>
+      )}
     </div>
   );
 }

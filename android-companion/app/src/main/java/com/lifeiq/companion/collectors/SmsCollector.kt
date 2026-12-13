@@ -18,13 +18,21 @@ object SmsCollector {
             PackageManager.PERMISSION_GRANTED
     }
 
-    fun collectNewInboxSms(context: Context, queueStore: LocalQueueStore): Int {
+    fun collectNewInboxSms(
+        context: Context,
+        queueStore: LocalQueueStore,
+        fullScan: Boolean = false,
+    ): Int {
         if (!hasSmsPermission(context)) return 0
 
         val now = System.currentTimeMillis()
-        // On first run, scan the last 7 days of transactional SMS.
-        val lastTs = queueStore.lastSmsTimestampMs.let {
-            if (it > 0L) it else now - 7L * 24L * 60L * 60L * 1000L
+        // On first run, scan the last 7 days; when fullScan=true, scan the entire SMS inbox from 0L.
+        val lastTs = if (fullScan) {
+            0L
+        } else {
+            queueStore.lastSmsTimestampMs.let {
+                if (it > 0L) it else now - 7L * 24L * 60L * 60L * 1000L
+            }
         }
 
         val projection = arrayOf(
