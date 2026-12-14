@@ -27,6 +27,7 @@ MERCHANT_RULES: tuple[MerchantRule, ...] = (
     MerchantRule(("ola",), "Ola", "Transport"),
     MerchantRule(("rapido",), "Rapido", "Transport"),
     MerchantRule(("irctc",), "IRCTC", "Travel"),
+    MerchantRule(("google play", "googleplay"), "Google Play", "Subscriptions", "Google Play"),
     MerchantRule(("netflix", "spotify", "youtube", "hotstar", "prime"), "Streaming Subscription", "Subscriptions"),
     MerchantRule(("airtel", "jio", "vi ", "act fibernet", "bescom", "electricity"), "Utility / Telecom", "Bills"),
 )

@@ -176,6 +176,7 @@ class IntegrationsStatusOut(BaseModel):
     unparsed_events_count: int = 0
     last_device_sync_at: datetime | None
     configured_secret_keys: list[str]
+    connected_gmail_emails: list[str] = Field(default_factory=list)
 
 
 class ReparseResponse(BaseModel):
@@ -186,6 +187,50 @@ class ReparseResponse(BaseModel):
     transactions_created: int
     transactions_merged: int
     still_unparsed: int
+
+
+class GmailAccountOut(BaseModel):
+    """Connected Gmail account metadata."""
+
+    email: str
+    secret_key: str
+    hint: str
+
+
+class GmailSyncResponse(BaseModel):
+    """Summary returned after syncing all connected Gmail accounts."""
+
+    accounts_synced: int
+    raw_logged: int
+    transactions_created: int
+    transactions_merged: int
+    errors: list[str] = Field(default_factory=list)
+
+
+class UploadedDocumentOut(BaseModel):
+    """Metadata for a stored GPay or bank statement PDF file."""
+
+    id: str
+    source_type: str
+    original_filename: str
+    stored_path: str
+    page_count: int
+    uploaded_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class PdfUploadResponse(BaseModel):
+    """Summary returned after storing, raw-loading, and staging an uploaded PDF."""
+
+    document_id: str
+    stored_path: str
+    page_count: int
+    raw_logged: int
+    skipped_duplicates: int
+    transactions_created: int
+    transactions_merged: int
+    unparsed_blocks: int
 
 
 class AiAskIn(BaseModel):

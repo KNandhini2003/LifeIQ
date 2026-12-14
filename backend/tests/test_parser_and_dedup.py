@@ -17,7 +17,10 @@ from app.core.database import Base, SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models.tables import IntegrationSecret, RawIngestionLog  # noqa: E402
 from app.schemas.ingestion import DeviceEventIn  # noqa: E402
-from app.services.secrets_vault import get_secret  # noqa: E402
+from app.services.deduplicator import upsert_transaction  # noqa: E402
+from app.services.gmail_sync import build_google_auth_url, parse_email_message, stage_gmail_raw_row, verify_oauth_state  # noqa: E402
+from app.services.pdf_importer import parse_pdf_raw_block, split_raw_pdf_blocks  # noqa: E402
+from app.services.secrets_vault import get_secret, save_secret  # noqa: E402
 from app.services.sms_parser import parse_device_event  # noqa: E402
 
 
@@ -237,3 +240,105 @@ def test_raw_first_stores_unparsed_and_reparse_processes_it() -> None:
     assert reparse_res.status_code == 200
     assert reparse_res.json()["checked"] == 1
     assert reparse_res.json()["still_unparsed"] == 1
+
+
+def test_gmail_oauth_url_and_email_receipt_dedup() -> None:
+    with SessionLocal() as db:
+        save_secret(db, "gmail_client_id", "123456.apps.googleusercontent.com")
+        db.commit()
+        url = build_google_auth_url(db, redirect_uri="http://localhost:8000/api/v1/oauth/google/callback", nonce="abc")
+        assert "prompt=consent+select_account" in url
+        assert "123456.apps.googleusercontent.com" in url
+        state_param = url.split("state=")[1].split("&")[0]
+        assert verify_oauth_state(state_param) is True
+
+        # Parse an email receipt matching an existing SMS transaction
+        sms_event = DeviceEventIn(
+            source="SMS",
+            sender_or_app="HDFCBK",
+            body="Sent Rs.620.00 From HDFC Bank A/c *1234 To SWIGGY On 12/12/26 Ref 998877665544",
+            event_time=datetime(2026, 12, 12, 20, 0, tzinfo=timezone.utc),
+        )
+        sms_parsed = parse_device_event(sms_event)
+        assert sms_parsed is not None
+        upsert_transaction(db, sms_parsed)
+
+        email_parsed = parse_email_message(
+            sender="Swiggy <noreply@swiggy.in>",
+            subject="Your Swiggy order #SWG-884122 is delivered",
+            body_text="Total paid Rs. 620.00 for Biryani. Order ID: SWG-884122",
+            sent_at=datetime(2026, 12, 12, 20, 1, tzinfo=timezone.utc),
+        )
+        assert email_parsed is not None
+        assert email_parsed.order_ref == "SWG-884122"
+        merged_txn, created = upsert_transaction(db, email_parsed)
+        assert created is False
+        assert set(merged_txn.sources) == {"SMS", "GMAIL"}
+        assert merged_txn.is_reconciled is True
+
+        # Non-financial email stored in raw is marked IGNORED in Stage
+        newsletter = RawIngestionLog(
+            source_type="GMAIL",
+            external_hash="hash-newsletter-1",
+            raw_payload={
+                "from": "news@example.com",
+                "subject": "Weekly digest",
+                "body_text": "Read this week's top tech stories.",
+                "sent_at": "2026-12-13T10:00:00+00:00",
+            },
+            parse_status="PENDING",
+        )
+        db.add(newsletter)
+        db.flush()
+        ok, created_n, merged_n = stage_gmail_raw_row(db, newsletter)
+        assert ok is False and created_n is False and merged_n is False
+        assert newsletter.parse_status == "IGNORED"
+
+
+def test_gpay_pdf_block_extraction_and_dedup() -> None:
+    sample_page = (
+        "Transaction statement\n"
+        "11 Dec 2026, 09:14 PM\n"
+        "Paid to Swiggy\n"
+        "UPI Transaction ID: 634512890123\n"
+        "Paid by HDFC Bank ****1234\n"
+        "₹450.00\n"
+        "12 Dec 2026, 10:00 AM\n"
+        "Received from Rahul Sharma\n"
+        "UPI Transaction ID: 634599887766\n"
+        "₹1,200.00\n"
+    )
+    blocks = split_raw_pdf_blocks([sample_page])
+    assert len(blocks) == 2
+
+    first = parse_pdf_raw_block(str(blocks[0]["raw_text"]), source_type="GPAY_PDF")
+    assert first is not None
+    assert first.amount == Decimal("450.00")
+    assert first.txn_type == "DEBIT"
+    assert first.merchant_clean == "Swiggy"
+    assert first.upi_ref_id == "634512890123"
+    assert first.account_last4 == "1234"
+    assert first.upi_app == "GPay"
+
+    second = parse_pdf_raw_block(str(blocks[1]["raw_text"]), source_type="GPAY_PDF")
+    assert second is not None
+    assert second.amount == Decimal("1200.00")
+    assert second.txn_type == "CREDIT"
+    assert second.upi_ref_id == "634599887766"
+
+    # Verify GPay overlapping-space layout ("02Jun, 2026 Paid toJIO ₹19" + "Paid byIndian Overseas Bank 8186")
+    compact_page = (
+        "01June 2026 -30November 2026 ₹1,03,831 ₹12,965.01\n"
+        "02Jun, 2026 Paid toJIO ₹19\n"
+        "07:33 PM UPI Transaction ID: 124101208342\n"
+        "Paid byIndian Overseas Bank 8186\n"
+    )
+    compact_blocks = split_raw_pdf_blocks([compact_page])
+    assert len(compact_blocks) == 1
+    jio = parse_pdf_raw_block(str(compact_blocks[0]["raw_text"]), source_type="GPAY_PDF")
+    assert jio is not None
+    assert jio.amount == Decimal("19")
+    assert jio.merchant_clean == "Utility / Telecom"
+    assert jio.upi_ref_id == "124101208342"
+    assert jio.account_last4 == "8186"
+    assert jio.bank_name == "Indian Overseas Bank"

@@ -93,3 +93,14 @@ CREATE TABLE IF NOT EXISTS integration_secrets (
     hint VARCHAR(32) NOT NULL DEFAULT 'configured',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 7. Stored Uploaded PDF Statements (Google Pay, Bank Statements)
+CREATE TABLE IF NOT EXISTS uploaded_documents (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_type VARCHAR(32) NOT NULL, -- GPAY_PDF, BANK_PDF
+    original_filename VARCHAR(255) NOT NULL,
+    stored_path VARCHAR(512) NOT NULL,
+    file_sha256 VARCHAR(64) NOT NULL UNIQUE,
+    page_count INTEGER NOT NULL DEFAULT 0,
+    uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

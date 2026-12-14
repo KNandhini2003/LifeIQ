@@ -6,12 +6,16 @@ import {
   API_BASE,
   askAssistant,
   deleteSecret,
+  fetchDocuments,
+  fetchGmailAccounts,
+  fetchGoogleAuthUrl,
   fetchIntegrationsStatus,
   fetchInventory,
   fetchSecrets,
   fetchSubscriptions,
   fetchSummary,
   fetchTransactions,
+  GmailAccount,
   IntegrationsStatus,
   InventoryItem,
   reparseRawLogs,
@@ -19,8 +23,11 @@ import {
   SecretStatus,
   seedDemoData,
   SubscriptionItem,
+  syncGmailAccounts,
   TransactionItem,
+  UploadedDocument,
   uploadCsvStatement,
+  uploadStatementPdf,
 } from "./api";
 
 type TabId = "overview" | "finances" | "orders" | "screentime" | "subscriptions" | "inventory" | "settings";
@@ -36,7 +43,6 @@ const CHART_COLORS = ["#10b981", "#06b6d4", "#8b5cf6", "#f59e0b", "#ec4899", "#6
 const SECRET_FIELDS = [
   { key: "gmail_client_id", label: "Gmail OAuth Client ID", placeholder: "xxxx.apps.googleusercontent.com" },
   { key: "gmail_client_secret", label: "Gmail OAuth Client Secret", placeholder: "GOCSPX-..." },
-  { key: "gmail_refresh_token", label: "Gmail OAuth Refresh Token", placeholder: "1//0g..." },
   { key: "bank_pdf_password", label: "Bank Statement PDF Password", placeholder: "e.g., Customer ID / DOB" },
   { key: "gemini_api_key", label: "Gemini API Key (Optional AI)", placeholder: "AIza..." },
 ];
@@ -117,6 +123,9 @@ export default function App() {
   const [subscriptions, setSubscriptions] = useState<SubscriptionItem[]>([]);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [integrations, setIntegrations] = useState<IntegrationsStatus | null>(null);
+  const [documents, setDocuments] = useState<UploadedDocument[]>([]);
+  const [pdfType, setPdfType] = useState<"GPAY_PDF" | "BANK_PDF">("GPAY_PDF");
+  const [pdfPassword, setPdfPassword] = useState("");
   const [banner, setBanner] = useState<string>("");
 
   // AI Assistant state
@@ -139,22 +148,31 @@ export default function App() {
   // Settings / Encrypted Vault states
   const [apiKey, setApiKey] = useState(() => localStorage.getItem("lifeiq_api_key") ?? "");
   const [secrets, setSecrets] = useState<SecretStatus[]>([]);
+  const [gmailAccounts, setGmailAccounts] = useState<GmailAccount[]>([]);
   const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
+  const [vaultStatus, setVaultStatus] = useState<string>("");
+
+  const notifyVault = (msg: string) => {
+    setVaultStatus(msg);
+    setBanner(msg);
+  };
 
   const loadAll = async () => {
     try {
-      const [sumData, txnData, subData, invData, intData] = await Promise.all([
+      const [sumData, txnData, subData, invData, intData, docData] = await Promise.all([
         fetchSummary(),
         fetchTransactions(100),
         fetchSubscriptions(),
         fetchInventory(),
         fetchIntegrationsStatus(),
+        fetchDocuments(),
       ]);
       setSummary(sumData);
       setTransactions(txnData);
       setSubscriptions(subData);
       setInventory(invData);
       setIntegrations(intData);
+      setDocuments(docData);
     } catch (err) {
       setBanner(err instanceof Error ? err.message : "Backend unreachable");
     }
@@ -162,17 +180,56 @@ export default function App() {
 
   useEffect(() => {
     void loadAll();
+    if (apiKey.trim()) {
+      void loadVaultSecrets(apiKey.trim(), true);
+    }
   }, []);
 
-  const loadVaultSecrets = async (keyToUse: string) => {
-    if (!keyToUse.trim()) return;
+  const loadVaultSecrets = async (keyToUse: string, silent = false) => {
+    if (!keyToUse.trim()) {
+      notifyVault("Enter LIFEIQ_API_KEY first.");
+      return;
+    }
     try {
-      const list = await fetchSecrets(keyToUse.trim());
+      const [list, gmails] = await Promise.all([
+        fetchSecrets(keyToUse.trim()),
+        fetchGmailAccounts(keyToUse.trim()),
+      ]);
       setSecrets(list);
+      setGmailAccounts(gmails);
       localStorage.setItem("lifeiq_api_key", keyToUse.trim());
-      setBanner("Encrypted vault unlocked.");
+      if (!silent) {
+        notifyVault("Encrypted vault unlocked.");
+      }
     } catch {
-      setBanner("Invalid X-API-Key — check LIFEIQ_API_KEY in .env.");
+      notifyVault("Invalid X-API-Key — check LIFEIQ_API_KEY in .env.");
+    }
+  };
+
+  const handleImportGoogleJson = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!apiKey.trim()) {
+      notifyVault("Enter LIFEIQ_API_KEY and click Unlock Vault first.");
+      return;
+    }
+    try {
+      const parsed = JSON.parse(await file.text()) as {
+        web?: { client_id?: string; client_secret?: string };
+        installed?: { client_id?: string; client_secret?: string };
+      };
+      const creds = parsed.web ?? parsed.installed;
+      if (!creds?.client_id || !creds?.client_secret) {
+        notifyVault("Could not find client_id and client_secret in that JSON file.");
+        return;
+      }
+      await saveSecret(apiKey.trim(), "gmail_client_id", creds.client_id);
+      await saveSecret(apiKey.trim(), "gmail_client_secret", creds.client_secret);
+      await loadVaultSecrets(apiKey.trim(), true);
+      await loadAll();
+      notifyVault("Imported & encrypted Gmail Client ID and Secret from JSON!");
+    } catch (err) {
+      notifyVault(err instanceof Error ? err.message : "Failed to import Google JSON");
     }
   };
 
@@ -577,6 +634,61 @@ export default function App() {
                   </button>
                 )}
               </div>
+
+              <div style={{ borderTop: "1px solid var(--border)", paddingTop: 12, marginBottom: 12 }}>
+                <div style={{ fontSize: "0.84rem", marginBottom: 8 }}>
+                  <strong>Upload Google Pay / Bank Statement PDF</strong>{" "}
+                  <span style={{ color: "var(--muted)" }}>(stored locally + raw-loaded + staged)</span>
+                </div>
+                <div className="form-grid" style={{ marginBottom: 8 }}>
+                  <select
+                    value={pdfType}
+                    onChange={(e) => setPdfType(e.target.value as "GPAY_PDF" | "BANK_PDF")}
+                  >
+                    <option value="GPAY_PDF">Google Pay (GPay) Statement PDF</option>
+                    <option value="BANK_PDF">Bank Statement PDF</option>
+                  </select>
+                  <input
+                    type="password"
+                    placeholder="PDF password (optional)"
+                    value={pdfPassword}
+                    onChange={(e) => setPdfPassword(e.target.value)}
+                  />
+                  <label className="btn" style={{ textAlign: "center" }}>
+                    Upload PDF
+                    <input
+                      type="file"
+                      accept=".pdf"
+                      hidden
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        try {
+                          setBanner("Storing PDF, loading raw blocks & staging...");
+                          const res = await uploadStatementPdf(file, pdfType, pdfPassword);
+                          setPdfPassword("");
+                          setBanner(
+                            `Stored ${file.name} (${res.page_count}p): ${res.raw_logged} raw blocks, ` +
+                              `${res.transactions_created} new, ${res.transactions_merged} merged, ${res.unparsed_blocks} unparsed.`
+                          );
+                          await loadAll();
+                        } catch (err) {
+                          setBanner(err instanceof Error ? err.message : "PDF upload failed");
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
+                {documents.map((d) => (
+                  <div className="list-item" key={d.id}>
+                    <span style={{ fontSize: "0.82rem" }}>
+                      <strong>{d.original_filename}</strong>{" "}
+                      <span style={{ color: "var(--muted)" }}>({d.page_count}p)</span>
+                    </span>
+                    <span className="badge badge-cyan">{d.source_type}</span>
+                  </div>
+                ))}
+              </div>
               <div className="list-item">
                 <span>CSV Rows Imported</span>
                 <span className="badge">{integrations?.csv_rows_count ?? 0}</span>
@@ -636,7 +748,7 @@ export default function App() {
               Credentials saved here are encrypted with Fernet in PostgreSQL (`integration_secrets`). Enter your{" "}
               <code>LIFEIQ_API_KEY</code> to unlock saving/managing secrets.
             </p>
-            <div className="input-row" style={{ marginBottom: 16 }}>
+            <div className="input-row" style={{ marginBottom: 12 }}>
               <input
                 type="password"
                 placeholder="Enter LIFEIQ_API_KEY (default: change-me-to-a-random-secret)"
@@ -647,6 +759,17 @@ export default function App() {
                 Unlock Vault
               </button>
             </div>
+            <div className="actions-row" style={{ marginBottom: 12 }}>
+              <label className="btn-secondary">
+                Import client_secret_*.json
+                <input type="file" accept=".json" onChange={handleImportGoogleJson} hidden />
+              </label>
+            </div>
+            {vaultStatus && (
+              <div className="card" style={{ background: "#0b1220", borderColor: "var(--cyan)", marginBottom: 14, padding: "10px 12px", fontSize: "0.84rem" }}>
+                {vaultStatus}
+              </div>
+            )}
 
             {SECRET_FIELDS.map((field) => {
               const saved = secrets.find((s) => s.secret_key === field.key);
@@ -672,14 +795,22 @@ export default function App() {
                       className="btn-secondary"
                       onClick={async () => {
                         const val = secretInputs[field.key];
-                        if (!apiKey || !val) return;
+                        if (!apiKey.trim()) {
+                          notifyVault("Enter LIFEIQ_API_KEY and click Unlock Vault first.");
+                          return;
+                        }
+                        if (!val?.trim()) {
+                          notifyVault(`Enter a value for ${field.label} before clicking Save.`);
+                          return;
+                        }
                         try {
-                          await saveSecret(apiKey, field.key, val);
+                          await saveSecret(apiKey.trim(), field.key, val.trim());
                           setSecretInputs((prev) => ({ ...prev, [field.key]: "" }));
-                          await loadVaultSecrets(apiKey);
+                          await loadVaultSecrets(apiKey.trim(), true);
                           await loadAll();
+                          notifyVault(`Saved ${field.label} (encrypted).`);
                         } catch (err) {
-                          setBanner(err instanceof Error ? err.message : "Failed to save secret");
+                          notifyVault(err instanceof Error ? err.message : "Failed to save secret");
                         }
                       }}
                     >
@@ -701,6 +832,112 @@ export default function App() {
                 </div>
               );
             })}
+
+            <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: "18px 0" }} />
+            <h4 style={{ margin: "0 0 8px" }}>Connected Gmail Accounts (Multi-Account)</h4>
+            <p style={{ color: "var(--muted)", fontSize: "0.82rem", marginTop: 0 }}>
+              Save Client ID &amp; Secret above, unlock Vault, then connect as many Gmail accounts as you like.
+            </p>
+            <div className="actions-row" style={{ marginBottom: 12 }}>
+              <button
+                className="btn"
+                onClick={async () => {
+                  if (!apiKey.trim()) {
+                    notifyVault("Enter LIFEIQ_API_KEY and click Unlock Vault first.");
+                    return;
+                  }
+                  try {
+                    const { auth_url } = await fetchGoogleAuthUrl(apiKey.trim());
+                    notifyVault("Opening Google sign-in...");
+                    const popup = window.open(auth_url, "_blank", "noopener,noreferrer");
+                    if (!popup) {
+                      window.location.href = auth_url;
+                    }
+                  } catch (err) {
+                    notifyVault(err instanceof Error ? err.message : "Failed to start Gmail OAuth");
+                  }
+                }}
+              >
+                + Connect Gmail Account
+              </button>
+              <button
+                className="btn-secondary"
+                onClick={async () => {
+                  if (!apiKey.trim()) {
+                    notifyVault("Enter LIFEIQ_API_KEY and click Unlock Vault first.");
+                    return;
+                  }
+                  try {
+                    notifyVault("Syncing recent Gmail receipts (90d)...");
+                    const res = await syncGmailAccounts(apiKey.trim(), false);
+                    const errNote = res.errors.length ? ` (Errors: ${res.errors.join("; ")})` : "";
+                    notifyVault(
+                      `Gmail synced ${res.accounts_synced} account(s): ${res.raw_logged} raw, ${res.transactions_created} new, ${res.transactions_merged} merged.${errNote}`
+                    );
+                    await loadVaultSecrets(apiKey.trim(), true);
+                    await loadAll();
+                  } catch (err) {
+                    notifyVault(err instanceof Error ? err.message : "Gmail sync failed");
+                  }
+                }}
+              >
+                Sync Gmail Now
+              </button>
+              <button
+                className="btn-secondary"
+                onClick={async () => {
+                  if (!apiKey.trim()) {
+                    notifyVault("Enter LIFEIQ_API_KEY and click Unlock Vault first.");
+                    return;
+                  }
+                  try {
+                    notifyVault("Loading raw Gmail history (up to 200 new emails/account)...");
+                    const res = await syncGmailAccounts(apiKey.trim(), true);
+                    const errNote = res.errors.length ? ` (Errors: ${res.errors.join("; ")})` : "";
+                    notifyVault(
+                      `Full Gmail raw load (${res.accounts_synced} account): ${res.raw_logged} raw emails saved, ${res.transactions_created} new, ${res.transactions_merged} merged.${errNote}`
+                    );
+                    await loadVaultSecrets(apiKey.trim(), true);
+                    await loadAll();
+                  } catch (err) {
+                    notifyVault(err instanceof Error ? err.message : "Full Gmail sync failed");
+                  }
+                }}
+              >
+                Load All Gmail Raw
+              </button>
+            </div>
+            {(gmailAccounts.length > 0
+              ? gmailAccounts
+              : (integrations?.connected_gmail_emails ?? []).map((email) => ({
+                  email,
+                  secret_key: `gmail_token:${email}`,
+                  hint: "connected",
+                }))
+            ).map((acct) => (
+              <div className="list-item" key={acct.secret_key}>
+                <span>
+                  <strong>{acct.email}</strong> <span className="badge">{acct.hint}</span>
+                </span>
+                {apiKey.trim() && (
+                  <button
+                    className="btn-danger"
+                    onClick={async () => {
+                      await deleteSecret(apiKey.trim(), acct.secret_key);
+                      await loadVaultSecrets(apiKey.trim(), true);
+                      await loadAll();
+                    }}
+                  >
+                    Disconnect
+                  </button>
+                )}
+              </div>
+            ))}
+            {gmailAccounts.length === 0 && (integrations?.connected_gmail_emails.length ?? 0) === 0 && (
+              <p style={{ color: "var(--muted)", fontSize: "0.82rem", marginBottom: 0 }}>
+                No Gmail accounts connected yet.
+              </p>
+            )}
           </section>
         </div>
       )}

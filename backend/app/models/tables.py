@@ -122,3 +122,17 @@ class IntegrationSecret(Base):
     encrypted_value: Mapped[str] = mapped_column(Text, nullable=False)
     hint: Mapped[str] = mapped_column(String(32), nullable=False, default="configured")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+
+class UploadedDocument(Base):
+    """Metadata for stored GPay and bank statement PDF files."""
+
+    __tablename__ = "uploaded_documents"
+
+    id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True, default=_uuid_str)
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    stored_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    file_sha256: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    uploaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)

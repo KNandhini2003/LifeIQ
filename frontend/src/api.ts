@@ -50,6 +50,7 @@ export interface IntegrationsStatus {
   unparsed_events_count: number;
   last_device_sync_at: string | null;
   configured_secret_keys: string[];
+  connected_gmail_emails: string[];
 }
 
 export interface ReparseResult {
@@ -70,6 +71,40 @@ export interface SecretStatus {
 export interface AiResponse {
   answer: string;
   highlights: string[];
+}
+
+export interface GmailAccount {
+  email: string;
+  secret_key: string;
+  hint: string;
+}
+
+export interface GmailSyncResult {
+  accounts_synced: number;
+  raw_logged: number;
+  transactions_created: number;
+  transactions_merged: number;
+  errors: string[];
+}
+
+export interface UploadedDocument {
+  id: string;
+  source_type: string;
+  original_filename: string;
+  stored_path: string;
+  page_count: number;
+  uploaded_at: string;
+}
+
+export interface PdfUploadResult {
+  document_id: string;
+  stored_path: string;
+  page_count: number;
+  raw_logged: number;
+  skipped_duplicates: number;
+  transactions_created: number;
+  transactions_merged: number;
+  unparsed_blocks: number;
 }
 
 export const API_BASE =
@@ -138,6 +173,22 @@ export async function uploadCsvStatement(
   return requestJson("/api/v1/ingest/csv", { method: "POST", body: form });
 }
 
+export async function uploadStatementPdf(
+  file: File,
+  sourceType: "GPAY_PDF" | "BANK_PDF" = "GPAY_PDF",
+  password?: string
+): Promise<PdfUploadResult> {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("source_type", sourceType);
+  if (password?.trim()) {
+    form.append("password", password.trim());
+  }
+  return requestJson("/api/v1/ingest/pdf", { method: "POST", body: form });
+}
+
+export const fetchDocuments = () => requestJson<UploadedDocument[]>("/api/v1/documents");
+
 export const fetchSecrets = (apiKey: string) =>
   requestJson<SecretStatus[]>("/api/v1/settings/secrets", {
     headers: { "X-API-Key": apiKey },
@@ -155,3 +206,22 @@ export const deleteSecret = (apiKey: string, secretKey: string) =>
     method: "DELETE",
     headers: { "X-API-Key": apiKey },
   });
+
+export const fetchGoogleAuthUrl = (apiKey: string) =>
+  requestJson<{ auth_url: string; redirect_uri: string }>("/api/v1/oauth/google/url", {
+    headers: { "X-API-Key": apiKey },
+  });
+
+export const fetchGmailAccounts = (apiKey: string) =>
+  requestJson<GmailAccount[]>("/api/v1/gmail/accounts", {
+    headers: { "X-API-Key": apiKey },
+  });
+
+export const syncGmailAccounts = (apiKey: string, fullHistory = false) =>
+  requestJson<GmailSyncResult>(
+    `/api/v1/gmail/sync?full_history=${fullHistory}&max_per_account=${fullHistory ? 200 : 50}`,
+    {
+      method: "POST",
+      headers: { "X-API-Key": apiKey },
+    }
+  );

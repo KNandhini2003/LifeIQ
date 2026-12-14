@@ -2,14 +2,18 @@
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import html as html_lib
+import secrets
+from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import HTMLResponse
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.models.tables import AppUsageLog, InventoryWarranty, RawIngestionLog, SubscriptionEmi, Transaction
+from app.models.tables import AppUsageLog, InventoryWarranty, RawIngestionLog, SubscriptionEmi, Transaction, UploadedDocument
 from app.schemas.ingestion import (
     AiAskIn,
     AiAskOut,
@@ -18,9 +22,12 @@ from app.schemas.ingestion import (
     CategorySpend,
     DeviceEventIn,
     DeviceSyncRequest,
+    GmailAccountOut,
+    GmailSyncResponse,
     IntegrationsStatusOut,
     InventoryIn,
     InventoryOut,
+    PdfUploadResponse,
     ReparseResponse,
     SecretStatusOut,
     SecretUpsertIn,
@@ -28,12 +35,27 @@ from app.schemas.ingestion import (
     SubscriptionOut,
     SyncResponse,
     TransactionOut,
+    UploadedDocumentOut,
 )
 from app.services.ai_analyst import answer_lifeiq_question
 from app.services.categorizer import classify_app_package
 from app.services.csv_importer import parse_bank_csv
 from app.services.deduplicator import record_raw_if_new, upsert_transaction
-from app.services.secrets_vault import delete_secret, list_secret_statuses, save_secret
+from app.services.gmail_sync import (
+    build_google_auth_url,
+    exchange_code_and_store_account,
+    list_connected_gmail_accounts,
+    stage_gmail_raw_row,
+    sync_all_gmail_accounts,
+    verify_oauth_state,
+)
+from app.services.pdf_importer import (
+    extract_pdf_pages_text,
+    parse_pdf_raw_block,
+    save_uploaded_pdf,
+    split_raw_pdf_blocks,
+)
+from app.services.secrets_vault import delete_secret, get_secret, list_secret_statuses, save_secret
 from app.services.sms_parser import is_otp_or_promo, parse_device_event
 
 router = APIRouter()
@@ -176,6 +198,91 @@ async def ingest_bank_csv(
     )
 
 
+@router.post("/ingest/pdf", response_model=PdfUploadResponse)
+async def ingest_statement_pdf(
+    file: UploadFile = File(...),
+    source_type: Literal["GPAY_PDF", "BANK_PDF"] = Form(default="GPAY_PDF"),
+    password: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+) -> PdfUploadResponse:
+    """Store uploaded GPay/bank PDF file, load raw blocks into raw_ingestion_logs, and stage into transactions."""
+    pdf_bytes = await file.read()
+    if not pdf_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded PDF file is empty.")
+
+    dest_path, file_sha256 = save_uploaded_pdf(pdf_bytes, file.filename or "statement.pdf")
+    vault_password = get_secret(db, "bank_pdf_password")
+
+    try:
+        pages_text, page_count = extract_pdf_pages_text(pdf_bytes, passwords=[password, vault_password])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    doc = db.scalar(select(UploadedDocument).where(UploadedDocument.file_sha256 == file_sha256))
+    if doc is None:
+        doc = UploadedDocument(
+            source_type=source_type,
+            original_filename=(file.filename or "statement.pdf")[:255],
+            stored_path=str(dest_path),
+            file_sha256=file_sha256,
+            page_count=page_count,
+        )
+        db.add(doc)
+        db.flush()
+
+    blocks = split_raw_pdf_blocks(pages_text)
+    raw_logged = 0
+    skipped_duplicates = 0
+    created_count = 0
+    merged_count = 0
+    unparsed_blocks = 0
+
+    for idx, block in enumerate(blocks):
+        raw_payload = {
+            "document_id": doc.id,
+            "filename": doc.original_filename,
+            "page": block["page"],
+            "block_index": idx,
+            "raw_text": block["raw_text"],
+        }
+        raw_row = record_raw_if_new(db, source_type, raw_payload, parse_status="PENDING")
+        if raw_row is None:
+            skipped_duplicates += 1
+            continue
+        raw_logged += 1
+
+        parsed = parse_pdf_raw_block(str(block["raw_text"]), source_type=source_type)
+        if parsed is None:
+            raw_row.parse_status = "UNPARSED"
+            unparsed_blocks += 1
+            continue
+
+        raw_row.parse_status = "PARSED"
+        _, created = upsert_transaction(db, parsed)
+        if created:
+            created_count += 1
+        else:
+            merged_count += 1
+
+    db.commit()
+    return PdfUploadResponse(
+        document_id=doc.id,
+        stored_path=doc.stored_path,
+        page_count=page_count,
+        raw_logged=raw_logged,
+        skipped_duplicates=skipped_duplicates,
+        transactions_created=created_count,
+        transactions_merged=merged_count,
+        unparsed_blocks=unparsed_blocks,
+    )
+
+
+@router.get("/documents", response_model=list[UploadedDocumentOut])
+def list_uploaded_documents(db: Session = Depends(get_db)) -> list[UploadedDocument]:
+    """List stored GPay and bank statement PDF documents."""
+    return list(db.scalars(select(UploadedDocument).order_by(desc(UploadedDocument.uploaded_at))).all())
+
+
 @router.get("/transactions", response_model=list[TransactionOut])
 def list_transactions(
     limit: int = Query(default=50, ge=1, le=200),
@@ -277,11 +384,11 @@ def create_inventory_item(payload: InventoryIn, db: Session = Depends(get_db)) -
 
 @router.post("/ingest/reparse", response_model=ReparseResponse)
 def reparse_raw_logs(db: Session = Depends(get_db)) -> ReparseResponse:
-    """Re-run parsing and deduplication over unparsed rows stored in raw_ingestion_logs."""
+    """Re-run parsing and deduplication over unparsed SMS, Notification, and Gmail raw logs."""
     pending_rows = list(
         db.scalars(
             select(RawIngestionLog).where(
-                RawIngestionLog.source_type.in_(["SMS", "NOTIFICATION"]),
+                RawIngestionLog.source_type.in_(["SMS", "NOTIFICATION", "GMAIL", "GPAY_PDF", "BANK_PDF"]),
                 RawIngestionLog.parse_status.in_(["PENDING", "UNPARSED"]),
             )
         ).all()
@@ -295,6 +402,34 @@ def reparse_raw_logs(db: Session = Depends(get_db)) -> ReparseResponse:
 
     for row in pending_rows:
         checked += 1
+        if row.source_type == "GMAIL":
+            ok, created, merged = stage_gmail_raw_row(db, row)
+            if ok:
+                parsed_count += 1
+                if created:
+                    created_count += 1
+                elif merged:
+                    merged_count += 1
+            elif row.parse_status == "UNPARSED":
+                still_unparsed += 1
+            continue
+
+        if row.source_type in {"GPAY_PDF", "BANK_PDF"}:
+            raw_text = str(row.raw_payload.get("raw_text", ""))
+            parsed_pdf = parse_pdf_raw_block(raw_text, source_type=row.source_type)
+            if parsed_pdf is None:
+                row.parse_status = "UNPARSED"
+                still_unparsed += 1
+                continue
+            row.parse_status = "PARSED"
+            parsed_count += 1
+            _, created = upsert_transaction(db, parsed_pdf)
+            if created:
+                created_count += 1
+            else:
+                merged_count += 1
+            continue
+
         event = DeviceEventIn.model_validate(row.raw_payload)
         full_text = f"{event.title or ''} {event.body}".strip()
         if not full_text or is_otp_or_promo(full_text):
@@ -337,6 +472,7 @@ def get_integrations_status(db: Session = Depends(get_db)) -> IntegrationsStatus
     usage_count = db.scalar(select(func.count(AppUsageLog.id))) or 0
     last_sync = db.scalar(select(func.max(RawIngestionLog.ingested_at)))
     secret_keys = [s.secret_key for s in list_secret_statuses(db)]
+    gmail_emails = [a["email"] for a in list_connected_gmail_accounts(db)]
 
     return IntegrationsStatusOut(
         sms_events_count=int(sms_count),
@@ -346,6 +482,7 @@ def get_integrations_status(db: Session = Depends(get_db)) -> IntegrationsStatus
         unparsed_events_count=int(unparsed_count),
         last_device_sync_at=last_sync,
         configured_secret_keys=secret_keys,
+        connected_gmail_emails=gmail_emails,
     )
 
 
@@ -498,3 +635,64 @@ def remove_integration_secret(secret_key: str, db: Session = Depends(get_db)) ->
         raise HTTPException(status_code=404, detail="Secret key not found")
     db.commit()
     return {"deleted": True}
+
+
+@router.get("/oauth/google/url", dependencies=[Depends(verify_api_key)])
+def get_google_oauth_url(request: Request, db: Session = Depends(get_db)) -> dict[str, str]:
+    """Generate a Google OAuth 2.0 URL for connecting an additional Gmail account."""
+    redirect_uri = str(request.url_for("google_oauth_callback"))
+    try:
+        auth_url = build_google_auth_url(db, redirect_uri=redirect_uri, nonce=secrets.token_hex(8))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"auth_url": auth_url, "redirect_uri": redirect_uri}
+
+
+@router.get("/oauth/google/callback", name="google_oauth_callback", response_class=HTMLResponse)
+def google_oauth_callback(
+    request: Request,
+    code: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> HTMLResponse:
+    """Handle Google OAuth redirect and store encrypted gmail_token:<email>."""
+    if error:
+        return HTMLResponse(f"<h3>Google OAuth cancelled: {html_lib.escape(error)}</h3>", status_code=400)
+    if not code or not state or not verify_oauth_state(state):
+        return HTMLResponse("<h3>Invalid or expired OAuth state.</h3>", status_code=400)
+
+    redirect_uri = str(request.url_for("google_oauth_callback"))
+    try:
+        email = exchange_code_and_store_account(db, code=code, redirect_uri=redirect_uri)
+        db.commit()
+    except Exception as exc:
+        return HTMLResponse(f"<h3>Failed to connect Gmail: {html_lib.escape(str(exc))}</h3>", status_code=400)
+
+    safe_email = html_lib.escape(email)
+    return HTMLResponse(
+        f"""
+        <html><body style="font-family:sans-serif;background:#070c16;color:#f1f5f9;padding:40px;">
+            <h2 style="color:#10b981;">Gmail Account Connected!</h2>
+            <p>Connected <strong>{safe_email}</strong> safely to LifeIQ (encrypted in PostgreSQL).</p>
+            <p>You can close this tab and click <strong>Refresh / Sync Gmail Now</strong> in LifeIQ Settings.</p>
+        </body></html>
+        """
+    )
+
+
+@router.get("/gmail/accounts", response_model=list[GmailAccountOut], dependencies=[Depends(verify_api_key)])
+def get_connected_gmail_accounts(db: Session = Depends(get_db)) -> list[GmailAccountOut]:
+    """List all connected Gmail accounts."""
+    return [GmailAccountOut(**item) for item in list_connected_gmail_accounts(db)]
+
+
+@router.post("/gmail/sync", response_model=GmailSyncResponse, dependencies=[Depends(verify_api_key)])
+def sync_gmail_accounts(
+    max_per_account: int = Query(default=50, ge=1, le=300),
+    full_history: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> GmailSyncResponse:
+    """Fetch order receipts, emailed statements, or full mail history across all connected Gmail accounts."""
+    result = sync_all_gmail_accounts(db, max_per_account=max_per_account, full_history=full_history)
+    return GmailSyncResponse(**result)

@@ -55,11 +55,16 @@ object PrivacyFilters {
         return packageName in WHITELISTED_NOTIFICATION_PACKAGES
     }
 
-    fun shouldForwardMessage(text: String): Boolean {
+    fun isOtpOrPromo(text: String): Boolean {
         val lowered = text.lowercase()
-        if (OTP_OR_PROMO_KEYWORDS.any { it in lowered }) {
+        return OTP_OR_PROMO_KEYWORDS.any { it in lowered }
+    }
+
+    fun shouldForwardMessage(text: String): Boolean {
+        if (isOtpOrPromo(text)) {
             return false
         }
+        val lowered = text.lowercase()
         return TRANSACTION_HINTS.any { it in lowered }
     }
 }

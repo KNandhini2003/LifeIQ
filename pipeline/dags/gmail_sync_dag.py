@@ -1,27 +1,32 @@
-"""Airflow DAG for scheduled Gmail receipt & auto-emailed bank statement sync."""
+"""Airflow DAG for scheduled multi-account Gmail receipt & PDF statement sync."""
 
 from datetime import datetime, timedelta
+import json
 import os
+from urllib.request import Request, urlopen
 
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 
 
 def fetch_gmail_receipts(**context) -> None:
-    """Placeholder task for Phase 1 Gmail OAuth sync.
-
-    Once GOOGLE_CLIENT_ID / token.json are configured, this task pulls unread
-    receipts (Swiggy, Zomato, Amazon, Blinkit) and emailed bank statements,
-    unlocks PDFs using BANK_STATEMENT_PDF_PASSWORD, and posts normalized records
-    to the LifeIQ FastAPI backend.
-    """
+    """Trigger Gmail sync across all connected accounts stored in integration_secrets."""
     backend_url = os.getenv("LIFEIQ_BACKEND_URL", "http://backend:8000")
-    print(f"[LifeIQ] Gmail sync triggered for {context['ds']} -> target backend {backend_url}")
+    api_key = os.getenv("LIFEIQ_API_KEY", "change-me-to-a-random-secret")
+    req = Request(
+        f"{backend_url}/api/v1/gmail/sync",
+        data=b"",
+        headers={"X-API-Key": api_key},
+        method="POST",
+    )
+    with urlopen(req, timeout=60) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    print(f"[LifeIQ] Gmail sync ({context['ds']}): {json.dumps(payload)}")
 
 
 with DAG(
     dag_id="lifeiq_gmail_sync",
-    description="Sync order receipts and auto-emailed bank statements from Gmail",
+    description="Sync order receipts and auto-emailed bank statements across connected Gmail accounts",
     start_date=datetime(2026, 12, 1),
     schedule="0 */6 * * *",  # Every 6 hours
     catchup=False,

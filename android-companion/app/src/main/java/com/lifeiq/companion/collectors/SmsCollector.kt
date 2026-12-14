@@ -64,7 +64,13 @@ object SmsCollector {
                 val dateMs = cursor.getLong(dateIdx)
                 if (dateMs > newestTs) newestTs = dateMs
 
-                if (PrivacyFilters.shouldForwardMessage(body)) {
+                // In fullScan mode, load all non-OTP SMS into raw_ingestion_logs as-is so Stage handles parsing.
+                val accept = if (fullScan) {
+                    body.isNotBlank() && !PrivacyFilters.isOtpOrPromo(body)
+                } else {
+                    PrivacyFilters.shouldForwardMessage(body)
+                }
+                if (accept) {
                     collected.add(
                         DeviceEventPayload(
                             source = "SMS",
