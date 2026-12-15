@@ -439,7 +439,7 @@ private fun SettingsScreen(config: AppConfigStore, onSaved: () -> Unit) {
     ) {
         Text("Backend Connection", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Text(
-            "Use http://10.0.2.2:8000 for Android Emulator, or your PC LAN / Tailscale IP for a physical phone.",
+            "Device ${config.deviceId}. Use adb reverse over USB and the key from secrets/next_device.txt.",
             style = MaterialTheme.typography.bodySmall,
             color = Color(0xFF9CA3AF),
         )

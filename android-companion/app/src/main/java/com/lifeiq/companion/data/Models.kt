@@ -9,9 +9,13 @@ data class UsageLogPayload(
     val packageName: String,
     val appLabel: String,
     val durationSeconds: Int,
+    val snapshotAt: String = java.time.Instant.now().toString(),
+    val timeZone: String = java.time.ZoneId.systemDefault().id,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("usage_date", usageDate)
+        put("snapshot_at", snapshotAt)
+        put("time_zone", timeZone)
         put("hour_bucket", hourBucket)
         put("package_name", packageName)
         put("app_label", appLabel)

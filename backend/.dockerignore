@@ -1,0 +1,7 @@
+*
+!app/
+!app/**
+!requirements.txt
+!defaults.json
+**/__pycache__
+**/*.pyc

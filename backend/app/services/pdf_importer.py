@@ -1,20 +1,21 @@
 """Google Pay & Bank statement PDF storage, raw block extraction, and staging parser."""
 
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
-import hashlib
 import io
-from pathlib import Path
 import re
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 
 import pdfplumber
+from pdfminer.pdfdocument import PDFPasswordIncorrect
+from pdfminer.pdfparser import PDFSyntaxError
+from pdfminer.psparser import PSEOF
 
 from app.schemas.ingestion import NormalizedTransaction
-from app.services.categorizer import classify_merchant
-from app.services.sms_parser import ACCOUNT_LAST4_PATTERN, AMOUNT_PATTERN, UPI_REF_PATTERN
-
-UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads" / "pdfs"
-IST = timezone(timedelta(hours=5, minutes=30))
+from app.services.sms_parser import (
+    ACCOUNT_LAST4_PATTERN,
+    AMOUNT_PATTERN,
+    UPI_REF_PATTERN,
+)
 
 # Matches GPay dates like "02Jun, 2026" or "11 Dec 2026, 09:14 PM" and standard bank dates.
 DATE_START_PATTERN = re.compile(
@@ -38,7 +39,9 @@ BANK_NAME_PATTERN = re.compile(
     r"(HDFC|SBI|ICICI|AXIS|KOTAK|CANARA|IOB|Indian Overseas Bank|Indian Bank|PNB|Union Bank|IDFC|Federal|BOB)",
     re.IGNORECASE,
 )
-PLAIN_AMOUNT_END_PATTERN = re.compile(r"([+-]?\s*(?:₹|rs\.?|inr)?\s*[\d,]+\.\d{2})\s*$", re.IGNORECASE)
+PLAIN_AMOUNT_END_PATTERN = re.compile(
+    r"([+-]?\s*(?:₹|rs\.?|inr)?\s*[\d,]+\.\d{2})\s*$", re.IGNORECASE
+)
 IGNORE_LINE_PREFIXES = (
     "note: this statement",
     "received. any payments",
@@ -46,17 +49,6 @@ IGNORE_LINE_PREFIXES = (
     "date &time",
     "date & time",
 )
-
-
-def save_uploaded_pdf(pdf_bytes: bytes, original_filename: str) -> tuple[Path, str]:
-    """Persist an uploaded PDF safely on disk and return (path, sha256)."""
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    file_hash = hashlib.sha256(pdf_bytes).hexdigest()
-    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(original_filename).name)[:80] or "statement.pdf"
-    dest_path = UPLOAD_DIR / f"{file_hash[:12]}_{safe_name}"
-    if not dest_path.exists():
-        dest_path.write_bytes(pdf_bytes)
-    return dest_path, file_hash
 
 
 def _extract_stream_ordered_page_text(page: pdfplumber.page.Page) -> str:
@@ -77,7 +69,10 @@ def _extract_stream_ordered_page_text(page: pdfplumber.page.Page) -> str:
             if idx > 0:
                 prev = chars[idx - 1]
                 # Insert space when PDF jumps to a new word column or backtracks X.
-                if float(ch["x0"]) < float(prev["x0"]) or (float(ch["x0"]) - float(prev["x0"])) > 13.5:
+                if (
+                    float(ch["x0"]) < float(prev["x0"])
+                    or (float(ch["x0"]) - float(prev["x0"])) > 13.5
+                ):
                     buf.append(" ")
             buf.append(ch["text"])
         text = " ".join("".join(buf).split())
@@ -98,7 +93,9 @@ def _has_overlapping_stream_chars(page: pdfplumber.page.Page) -> bool:
     return False
 
 
-def extract_pdf_pages_text(pdf_bytes: bytes, passwords: list[str | None]) -> tuple[list[str], int]:
+def extract_pdf_pages_text(
+    pdf_bytes: bytes, passwords: list[str | None]
+) -> tuple[list[str], int]:
     """Open a PDF (trying optional passwords) and return list of page texts and page count."""
     tried = []
     for pwd in [*passwords, "", None]:
@@ -114,9 +111,18 @@ def extract_pdf_pages_text(pdf_bytes: bytes, passwords: list[str | None]) -> tup
                     else:
                         pages.append(page.extract_text() or "")
                 return pages, len(pdf.pages)
-        except Exception:
-            continue
-    raise ValueError("Unable to open PDF. If it is password-protected, provide the PDF password.")
+        except (
+            PDFPasswordIncorrect,
+            PDFSyntaxError,
+            PSEOF,
+            ValueError,
+            TypeError,
+            OSError,
+        ):
+            pass
+    raise ValueError(
+        "Unable to open PDF. If it is password-protected, provide the PDF password."
+    )
 
 
 def split_raw_pdf_blocks(pages_text: list[str]) -> list[dict[str, object]]:
@@ -129,17 +135,21 @@ def split_raw_pdf_blocks(pages_text: list[str]) -> list[dict[str, object]]:
             if not line:
                 continue
             lowered = line.lower()
-            if lowered.startswith(IGNORE_LINE_PREFIXES) or re.fullmatch(r"page\s+\d+(?:\s+of\s+\d+)?", lowered):
+            if lowered.startswith(IGNORE_LINE_PREFIXES) or re.fullmatch(
+                r"page\s+\d+(?:\s+of\s+\d+)?", lowered
+            ):
                 continue
 
             date_match = DATE_START_PATTERN.match(line)
             if date_match:
-                remainder = line[date_match.end():].lstrip()
+                remainder = line[date_match.end() :].lstrip()
                 # Skip GPay period summary line like "01June 2026 -30November 2026 ₹1,03,831 ₹12,965.01"
                 if remainder.startswith("-"):
                     continue
                 if current_lines:
-                    blocks.append({"page": page_idx, "raw_text": "\n".join(current_lines)})
+                    blocks.append(
+                        {"page": page_idx, "raw_text": "\n".join(current_lines)}
+                    )
                 current_lines = [line]
             elif current_lines:
                 current_lines.append(line)
@@ -150,7 +160,7 @@ def split_raw_pdf_blocks(pages_text: list[str]) -> list[dict[str, object]]:
     return blocks
 
 
-def _parse_flexible_date(date_str: str, time_str: str | None = None) -> datetime | None:
+def _parse_flexible_date(date_str: str, time_str: str | None, zone) -> datetime | None:
     # Normalize "02Jun, 2026" -> "02 Jun 2026"
     normalized = re.sub(r"^(\d{1,2})([A-Za-z])", r"\1 \2", date_str.strip())
     cleaned = " ".join(normalized.replace(",", " ").split())
@@ -172,24 +182,30 @@ def _parse_flexible_date(date_str: str, time_str: str | None = None) -> datetime
     )
     for fmt in formats:
         try:
-            return datetime.strptime(cleaned, fmt).replace(tzinfo=IST).astimezone(timezone.utc)
+            return datetime.strptime(cleaned, fmt).replace(tzinfo=zone).astimezone(UTC)
         except ValueError:
             continue
     return None
 
 
-def parse_pdf_raw_block(raw_text: str, source_type: str = "GPAY_PDF") -> NormalizedTransaction | None:
+def parse_pdf_raw_block(
+    raw_text: str, source_type: str, zone
+) -> NormalizedTransaction | None:
     """Parse a raw PDF transaction block (Google Pay or generic bank statement) into NormalizedTransaction."""
     date_match = DATE_START_PATTERN.match(raw_text.strip())
     if not date_match:
         return None
 
     time_match = TIME_PATTERN.search(raw_text)
-    txn_time = _parse_flexible_date(date_match.group(1), time_match.group(1) if time_match else None)
+    txn_time = _parse_flexible_date(
+        date_match.group(1), time_match.group(1) if time_match else None, zone
+    )
     if txn_time is None:
         return None
 
-    amount_match = AMOUNT_PATTERN.search(raw_text) or PLAIN_AMOUNT_END_PATTERN.search(raw_text)
+    amount_match = AMOUNT_PATTERN.search(raw_text) or PLAIN_AMOUNT_END_PATTERN.search(
+        raw_text
+    )
     if not amount_match:
         return None
 
@@ -202,39 +218,57 @@ def parse_pdf_raw_block(raw_text: str, source_type: str = "GPAY_PDF") -> Normali
         return None
 
     lowered = raw_text.lower()
-    is_credit = any(k in lowered for k in ("received from", "refund", "credited", "cashback", "deposit", "+₹", "+rs"))
+    is_credit = any(
+        k in lowered
+        for k in (
+            "received from",
+            "refund",
+            "credited",
+            "cashback",
+            "deposit",
+            "+₹",
+            "+rs",
+        )
+    )
     txn_type = "CREDIT" if is_credit else "DEBIT"
 
     merchant_match = GPAY_MERCHANT_PATTERN.search(raw_text)
     if merchant_match:
         merchant_raw = merchant_match.group(1).strip()
     else:
-        remainder = raw_text[date_match.end():].strip()
+        remainder = raw_text[date_match.end() :].strip()
         merchant_raw = " ".join(remainder.splitlines())[:120]
 
-    merchant_clean, category, platform = classify_merchant(
-        f"{merchant_raw} {raw_text}", fallback_name=merchant_raw[:60] or "Google Pay Transfer"
-    )
+    merchant_clean = merchant_raw
 
     ref_match = GPAY_REF_PATTERN.search(raw_text) or UPI_REF_PATTERN.search(raw_text)
     paid_by_match = PAID_BY_BANK_PATTERN.search(raw_text)
-    last4_match = paid_by_match or ACCOUNT_LAST4_PATTERN.search(raw_text) or re.search(r"\*{2,4}(\d{4})", raw_text)
+    last4_match = (
+        paid_by_match
+        or ACCOUNT_LAST4_PATTERN.search(raw_text)
+        or re.search(r"\*{2,4}(\d{4})", raw_text)
+    )
     bank_match = BANK_NAME_PATTERN.search(raw_text)
-    bank_name = bank_match.group(1).title() if bank_match else (paid_by_match.group(1).strip().title() if paid_by_match else None)
+    bank_name = (
+        bank_match.group(1).title()
+        if bank_match
+        else (paid_by_match.group(1).strip().title() if paid_by_match else None)
+    )
 
     return NormalizedTransaction(
         amount=amount,
         txn_type=txn_type,  # type: ignore[arg-type]
         merchant_raw=merchant_raw[:255] if merchant_raw else None,
         merchant_clean=merchant_clean,
-        category=category,
-        payment_channel="UPI" if (source_type == "GPAY_PDF" or "upi" in lowered or ref_match) else "BANK",
+        payment_channel="UPI"
+        if (source_type == "GPAY_PDF" or "upi" in lowered or ref_match)
+        else "BANK",
         upi_app="GPay" if source_type == "GPAY_PDF" else None,
         bank_name=bank_name,
-        account_last4=last4_match.group(2 if paid_by_match else 1) if last4_match else None,
+        account_last4=last4_match.group(2 if paid_by_match else 1)
+        if last4_match
+        else None,
         upi_ref_id=ref_match.group(1) if ref_match else None,
-        platform=platform,
-        order_status="DELIVERED" if platform and txn_type == "DEBIT" else None,
         source=source_type,
         txn_time=txn_time,
     )

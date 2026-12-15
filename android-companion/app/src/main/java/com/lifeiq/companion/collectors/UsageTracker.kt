@@ -20,21 +20,22 @@ object UsageTracker {
         return mode == AppOpsManager.MODE_ALLOWED
     }
 
-    fun collectTodayUsage(context: Context): List<UsageLogPayload> {
+    fun collectTodayUsage(context: Context, day: LocalDate = LocalDate.now()): List<UsageLogPayload> {
         if (!hasUsagePermission(context)) return emptyList()
 
         val usageStatsManager = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
         val pm = context.packageManager
         val zone = ZoneId.systemDefault()
-        val today = LocalDate.now(zone)
+        val today = day
         val startMs = today.atStartOfDay(zone).toInstant().toEpochMilli()
-        val endMs = System.currentTimeMillis()
+        val endMs = minOf(System.currentTimeMillis(), today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli())
 
         val stats = usageStatsManager.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, startMs, endMs)
             ?: return emptyList()
 
         val aggregatedMs = HashMap<String, Long>()
         for (item in stats) {
+            if (item.firstTimeStamp < startMs || item.firstTimeStamp >= endMs) continue
             if (item.totalTimeInForeground <= 1000L) continue
             aggregatedMs[item.packageName] = (aggregatedMs[item.packageName] ?: 0L) + item.totalTimeInForeground
         }
@@ -60,6 +61,8 @@ object UsageTracker {
                         packageName = pkg,
                         appLabel = label,
                         durationSeconds = seconds,
+                        snapshotAt = java.time.Instant.now().toString(),
+                        timeZone = zone.id,
                     )
                 )
             }

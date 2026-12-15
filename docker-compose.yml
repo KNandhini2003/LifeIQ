@@ -1,107 +1,90 @@
+name: lifeiq-next
 services:
   postgres:
     image: pgvector/pgvector:pg16
-    container_name: lifeiq-postgres
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-lifeiq}
-      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
-      POSTGRES_DB: ${POSTGRES_DB:-lifeiq}
-    secrets:
-      - postgres_password
-    ports:
-      - "5432:5432"
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
+      POSTGRES_PASSWORD_FILE: /run/secrets/db
+    secrets: [db]
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - fresh_pg:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lifeiq} -d ${POSTGRES_DB:-lifeiq}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
+      retries: 20
       timeout: 5s
-      retries: 10
 
   backend:
-    build:
-      context: ./backend
-    container_name: lifeiq-backend
-    env_file:
-      - .env
+    build: ./backend
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-lifeiq}
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
-      POSTGRES_DB: ${POSTGRES_DB:-lifeiq}
-      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
-      LIFEIQ_MASTER_KEY_FILE: /run/secrets/lifeiq_master_key
-    secrets:
-      - postgres_password
-      - lifeiq_master_key
+      POSTGRES_PASSWORD_FILE: /run/secrets/db
+      LIFEIQ_MASTER_KEY_FILE: /run/secrets/master
+      LIFEIQ_API_KEY_FILE: /run/secrets/owner
+      LIFEIQ_DEVICE_KEY_FILE: /run/secrets/device
+      LIFEIQ_SCHEDULER_KEY_FILE: /run/secrets/scheduler
+      ARCHIVE_DIR: /archive
+      UPLOAD_BYTES: ${UPLOAD_BYTES:-33554432}
+      OAUTH_REDIRECT: ${PUBLIC_URL:-http://localhost:5173}/api/v1/oauth/google/callback
+    secrets: [db, master, owner, device, scheduler]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     volumes:
-      - ./backend:/app
+      - archive:/archive
     depends_on:
-      postgres:
-        condition: service_healthy
-
-  airflow:
-    image: apache/airflow:2.10.4-python3.11
-    container_name: lifeiq-airflow
-    entrypoint: /bin/bash
-    command:
-      - -c
-      - |
-        export AIRFLOW__DATABASE__SQL_ALCHEMY_CONN="postgresql+psycopg2://${POSTGRES_USER:-lifeiq}:$$(tr -d '\r\n' < /run/secrets/postgres_password)@postgres:5432/airflow"
-        exec /entrypoint standalone
-    environment:
-      AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-      _AIRFLOW_DB_MIGRATE: "true"
-      _AIRFLOW_WWW_USER_CREATE: "true"
-      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:-admin}
-      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
-      LIFEIQ_BACKEND_URL: http://backend:8000
-      LIFEIQ_API_KEY: ${LIFEIQ_API_KEY:-change-me-to-a-random-secret}
-    secrets:
-      - postgres_password
-    ports:
-      - "8080:8080"
-    volumes:
-      - ./pipeline/dags:/opt/airflow/dags
-      - ./pipeline/logs:/opt/airflow/logs
-    depends_on:
-      postgres:
-        condition: service_healthy
+      postgres: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')"]
+      interval: 10s
+      retries: 10
 
   frontend:
     image: node:20-alpine
-    container_name: lifeiq-frontend
     working_dir: /app
-    command: sh -c "npm install && npm run dev -- --host 0.0.0.0 --port 5173"
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0 --port 5173"
+    environment:
+      API_TARGET: http://backend:8000
     ports:
-      - "5173:5173"
+      - "127.0.0.1:${WEB_PORT:-5173}:5173"
     volumes:
       - ./frontend:/app
-      - frontend_node_modules:/app/node_modules
+      - modules:/app/node_modules
     depends_on:
-      - backend
+      backend: {condition: service_healthy}
 
-  adminer:
-    image: adminer:4
-    container_name: lifeiq-adminer
-    ports:
-      - "8081:8080"
+  airflow:
+    image: apache/airflow:2.10.4-python3.11
+    command: scheduler
     environment:
-      ADMINER_DEFAULT_SERVER: postgres
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      _AIRFLOW_DB_MIGRATE: "true"
+      LIFEIQ_BACKEND_URL: http://backend:8000
+      LIFEIQ_POLL_CRON: "${POLL_CRON:-*/5 * * * *}"
+      LIFEIQ_SCHEDULER_KEY_FILE: /run/secrets/scheduler
+    secrets: [scheduler]
+    volumes:
+      - scheduler_home:/opt/airflow
+      - ./pipeline/dags:/opt/airflow/dags:ro
     depends_on:
-      postgres:
-        condition: service_healthy
+      backend: {condition: service_healthy}
 
 secrets:
-  postgres_password:
-    file: ./secrets/postgres_password.txt
-  lifeiq_master_key:
-    file: ./secrets/lifeiq_master_key.txt
+  db: {file: ./secrets/next_db.txt}
+  master: {file: ./secrets/next_master.txt}
+  owner: {file: ./secrets/next_owner.txt}
+  device: {file: ./secrets/next_device.txt}
+  scheduler: {file: ./secrets/next_scheduler.txt}
 
 volumes:
-  postgres_data:
-  frontend_node_modules:
+  fresh_pg:
+  archive:
+  modules:
+  scheduler_home:

@@ -1,0 +1,286 @@
+{
+  "timezone": "Asia/Kolkata",
+  "currency": "INR",
+  "match_minutes": 10,
+  "recurrence_months": 3,
+  "amount_tolerance_percent": 10,
+  "categories": {
+    "employment": "Employment",
+    "refund": "Refund",
+    "subscriptions": "Subscriptions",
+    "groceries": "Groceries",
+    "food_delivery": "Food Delivery",
+    "shopping": "Shopping",
+    "transport": "Transport",
+    "travel": "Travel",
+    "bills": "Bills",
+    "health": "Healthcare",
+    "education": "Education",
+    "transfer": "Transfer",
+    "other": "Other",
+    "investment": "Investment",
+    "interest": "Interest"
+  },
+  "rules": [
+    {
+      "keywords": [
+        "salary",
+        "payroll"
+      ],
+      "category": "employment",
+      "subcategory": "Salary",
+      "direction": "CREDIT",
+      "nature": "INCOME",
+      "recurring": true
+    },
+    {
+      "keywords": [
+        "refund"
+      ],
+      "category": "refund",
+      "direction": "CREDIT",
+      "nature": "REFUND"
+    },
+    {
+      "keywords": [
+        "amazon prime"
+      ],
+      "category": "subscriptions",
+      "direction": "DEBIT",
+      "nature": "EXPENSE",
+      "recurring": true
+    },
+    {
+      "keywords": [
+        "instamart"
+      ],
+      "merchant": "Swiggy Instamart",
+      "category": "groceries",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "swiggy"
+      ],
+      "merchant": "Swiggy",
+      "category": "food_delivery",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "zomato"
+      ],
+      "merchant": "Zomato",
+      "category": "food_delivery",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "blinkit",
+        "grofers"
+      ],
+      "merchant": "Blinkit",
+      "category": "groceries",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "zepto"
+      ],
+      "merchant": "Zepto",
+      "category": "groceries",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "bigbasket"
+      ],
+      "merchant": "BigBasket",
+      "category": "groceries",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "amazon",
+        "amzn"
+      ],
+      "merchant": "Amazon",
+      "category": "shopping",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "flipkart"
+      ],
+      "merchant": "Flipkart",
+      "category": "shopping",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "myntra"
+      ],
+      "merchant": "Myntra",
+      "category": "shopping",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "uber"
+      ],
+      "merchant": "Uber",
+      "category": "transport",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "ola"
+      ],
+      "merchant": "Ola",
+      "category": "transport",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "rapido"
+      ],
+      "merchant": "Rapido",
+      "category": "transport",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "irctc"
+      ],
+      "merchant": "IRCTC",
+      "category": "travel",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "google play",
+        "googleplay"
+      ],
+      "merchant": "Google Play",
+      "category": "subscriptions",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "netflix",
+        "spotify",
+        "youtube",
+        "hotstar",
+        "prime"
+      ],
+      "merchant": "Streaming Subscription",
+      "category": "subscriptions",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    },
+    {
+      "keywords": [
+        "airtel",
+        "jio",
+        "vi ",
+        "act fibernet",
+        "bescom",
+        "electricity"
+      ],
+      "merchant": "Utility / Telecom",
+      "category": "bills",
+      "direction": "DEBIT",
+      "nature": "EXPENSE"
+    }
+  ],
+  "apps": {
+    "com.instagram.android": "Social",
+    "com.facebook.katana": "Social",
+    "com.whatsapp": "Messaging",
+    "com.google.android.youtube": "Video",
+    "com.netflix.mediaclient": "Video",
+    "com.spotify.music": "Audio",
+    "com.google.android.apps.nbu.paisa.user": "Finance",
+    "com.phonepe.app": "Finance",
+    "net.one97.paytm": "Finance"
+  },
+  "gmail": {
+    "enabled": false,
+    "run_time": "06:00",
+    "query": "subject:(receipt OR invoice OR debited OR credited OR statement OR paid OR salary)",
+    "lookback_days": 30,
+    "retries": 2
+  },
+  "devices": {},
+  "banks": {
+    "HDFC": "HDFC Bank",
+    "SBI": "SBI",
+    "ICICI": "ICICI Bank",
+    "AXIS": "Axis Bank",
+    "KOTAK": "Kotak Bank",
+    "CANARA": "Canara Bank",
+    "CANBNK": "Canara Bank",
+    "PNB": "Punjab National Bank",
+    "UNION": "Union Bank",
+    "UBOI": "Union Bank",
+    "IOB": "Indian Overseas Bank",
+    "INDIAN": "Indian Bank",
+    "INDBNK": "Indian Bank",
+    "IDFC": "IDFC First Bank",
+    "INDUS": "IndusInd Bank",
+    "YESB": "Yes Bank",
+    "FED": "Federal Bank",
+    "BOB": "Bank of Baroda",
+    "BARODA": "Bank of Baroda",
+    "KVB": "Karur Vysya Bank",
+    "CITI": "Citibank",
+    "HSBC": "HSBC",
+    "AMEX": "American Express",
+    "AIRTEL": "Airtel Payments Bank",
+    "PAYTM": "Paytm Payments Bank"
+  },
+  "payment_apps": {
+    "com.google.android.apps.nbu.paisa.user": "GPay",
+    "com.phonepe.app": "PhonePe",
+    "net.one97.paytm": "Paytm"
+  },
+  "debit_hints": [
+    "debited",
+    "deducted",
+    "sent",
+    "paid",
+    "spent",
+    "withdrawn",
+    "transferred",
+    "purchase",
+    "order confirmed",
+    "placed",
+    "charged",
+    "billed",
+    "auto-debit",
+    "dr."
+  ],
+  "credit_hints": [
+    "credited",
+    "received",
+    "refunded",
+    "deposited",
+    "cashback",
+    "reversed",
+    "cr."
+  ]
+}

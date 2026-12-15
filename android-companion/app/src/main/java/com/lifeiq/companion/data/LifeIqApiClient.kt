@@ -45,6 +45,7 @@ class LifeIqApiClient(private val config: AppConfigStore) {
         runCatching {
             val request = Request.Builder()
                 .url("${config.backendUrl}/api/v1/analytics/summary")
+                .addHeader("X-API-Key", config.apiKey)
                 .get()
                 .build()
 

@@ -81,7 +81,11 @@ object SyncManager {
             if (includeUsage || fullSmsBackfill) {
                 SmsCollector.collectNewInboxSms(context, queue, fullScan = fullSmsBackfill)
             }
-            if (includeUsage) UsageTracker.collectTodayUsage(context) else emptyList()
+            if (includeUsage) {
+                val today = java.time.LocalDate.now()
+                UsageTracker.collectTodayUsage(context, today.minusDays(1)) +
+                    UsageTracker.collectTodayUsage(context, today)
+            } else emptyList()
         }
 
         val initialPending = queue.getPendingEvents()

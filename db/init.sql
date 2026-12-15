@@ -1,115 +1,90 @@
--- Create separate Airflow metadata database inside the same Postgres instance
-SELECT 'CREATE DATABASE airflow'
-WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'airflow')\gexec
-
--- Enable pgvector extension on the lifeiq database
-\c lifeiq;
-CREATE EXTENSION IF NOT EXISTS vector;
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
-
--- 1. Raw incoming payloads for auditability & idempotency
-CREATE TABLE IF NOT EXISTS raw_ingestion_logs (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    source_type VARCHAR(32) NOT NULL, -- SMS, NOTIFICATION, GMAIL, BANK_CSV, BANK_PDF
-    external_hash VARCHAR(64) NOT NULL UNIQUE,
-    raw_payload JSONB NOT NULL,
-    parse_status VARCHAR(24) NOT NULL DEFAULT 'PENDING', -- PENDING, PARSED, UNPARSED, IGNORED
-    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+-- Run once on an empty PostgreSQL database.
+BEGIN;
+CREATE TABLE lifeiq_configuration (
+ config_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ config_group text NOT NULL, scope_id text NOT NULL, config_key text NOT NULL,
+ config_value jsonb NOT NULL, version integer NOT NULL DEFAULT 1,
+ is_encrypted boolean NOT NULL DEFAULT false, is_active boolean NOT NULL DEFAULT true,
+ description text, created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now(),
+ UNIQUE(config_group,scope_id,config_key)
 );
 
--- 2. Combined Transactions + Orders table
-CREATE TABLE IF NOT EXISTS transactions (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    amount NUMERIC(12, 2) NOT NULL,
-    txn_type VARCHAR(16) NOT NULL CHECK (txn_type IN ('DEBIT', 'CREDIT')),
-    merchant_raw VARCHAR(255),
-    merchant_clean VARCHAR(255) NOT NULL,
-    category VARCHAR(64) NOT NULL DEFAULT 'Uncategorized',
-    payment_channel VARCHAR(32) NOT NULL DEFAULT 'UPI', -- UPI, CARD, NETBANKING, ATM, COD, OTHER
-    upi_app VARCHAR(32),
-    bank_name VARCHAR(64),
-    account_last4 VARCHAR(8),
-    upi_ref_id VARCHAR(64),
-    balance_after NUMERIC(12, 2),
-    -- Nullable order fields (only populated for Swiggy, Zomato, Amazon, Blinkit, Flipkart, etc.)
-    platform VARCHAR(64),
-    order_ref VARCHAR(128),
-    order_status VARCHAR(32), -- PLACED, DELIVERED, CANCELLED, RETURNED
-    items_json JSONB,
-    -- Reconciliation metadata
-    sources JSONB NOT NULL DEFAULT '[]'::jsonb,
-    txn_time TIMESTAMPTZ NOT NULL,
-    is_reconciled BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+CREATE TABLE lifeiq_audit_log (
+ audit_id uuid PRIMARY KEY DEFAULT gen_random_uuid(), batch_id uuid NOT NULL,
+ event_type text NOT NULL, source_type text NOT NULL, scope_id text NOT NULL,
+ trigger_type text NOT NULL, attempt_number int NOT NULL, status text NOT NULL,
+ started_at timestamptz DEFAULT clock_timestamp(), completed_at timestamptz,
+ counts jsonb NOT NULL DEFAULT '{}', error_message text, metadata jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX ON lifeiq_audit_log(started_at DESC);
+CREATE INDEX ON lifeiq_audit_log(batch_id);
+
+CREATE TABLE lifeiq_transaction_stage (
+ transaction_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ transaction_date timestamptz NOT NULL, amount numeric(18,2) NOT NULL CHECK(amount>0),
+ currency text NOT NULL, transaction_type text NOT NULL CHECK(transaction_type IN ('CREDIT','DEBIT')),
+ transaction_status text NOT NULL, transaction_nature text NOT NULL,
+ merchant_name text NOT NULL, description text, category text, sub_category text,
+ payment_method text, bank_name text, account_identifier text, reference_number text,
+ is_self_transfer boolean DEFAULT false, is_recurring boolean DEFAULT false,
+ is_verified boolean DEFAULT false, classification_version int NOT NULL,
+ metadata jsonb NOT NULL DEFAULT '{}', created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now()
+);
+CREATE INDEX ON lifeiq_transaction_stage(reference_number);
+CREATE INDEX ON lifeiq_transaction_stage(transaction_date DESC);
+CREATE INDEX ON lifeiq_transaction_stage(amount, currency, transaction_date);
+
+CREATE TABLE lifeiq_transaction_raw (
+ raw_id uuid PRIMARY KEY DEFAULT gen_random_uuid(), batch_id uuid NOT NULL,
+ source_type text NOT NULL, source_scope text NOT NULL, source_identifier text NOT NULL,
+ raw_payload jsonb NOT NULL, file_ref text, file_checksum text, record_locator text,
+ record_hash text NOT NULL, received_at timestamptz, created_at timestamptz DEFAULT now(),
+ processing_status text NOT NULL DEFAULT 'PENDING', error_message text, processed_at timestamptz,
+ parser_version text, decision jsonb, transaction_id uuid REFERENCES lifeiq_transaction_stage,
+ UNIQUE(source_type,source_scope,source_identifier)
+);
+CREATE INDEX ON lifeiq_transaction_raw(transaction_id);
+CREATE INDEX ON lifeiq_transaction_raw(processing_status);
+
+CREATE TABLE lifeiq_daily_usage_stage (
+ usage_id uuid PRIMARY KEY DEFAULT gen_random_uuid(), device_id text NOT NULL,
+ usage_date date NOT NULL, time_zone text NOT NULL, package_name text NOT NULL,
+ app_name text NOT NULL, app_category text, usage_seconds bigint NOT NULL CHECK(usage_seconds>=0),
+ open_count int CHECK(open_count>=0), last_used_at timestamptz, snapshot_at timestamptz NOT NULL,
+ created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now(),
+ UNIQUE(device_id,usage_date,package_name)
 );
 
-CREATE INDEX IF NOT EXISTS idx_transactions_txn_time ON transactions (txn_time DESC);
-CREATE INDEX IF NOT EXISTS idx_transactions_upi_ref ON transactions (upi_ref_id) WHERE upi_ref_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_transactions_order_ref ON transactions (order_ref) WHERE order_ref IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions (category);
+CREATE VIEW lifeiq_transaction_view AS
+WITH evidence AS (
+ SELECT transaction_id,count(*) source_count FROM lifeiq_transaction_raw
+ WHERE transaction_id IS NOT NULL GROUP BY transaction_id
+), localised AS (
+ SELECT t.*,coalesce(e.source_count,0) source_count,
+ (transaction_date AT TIME ZONE (c.config_value->>'timezone'))::date local_date,
+ c.config_value->'categories'->t.category category_label,
+ transaction_status='SETTLED' AND NOT is_self_transfer eligible
+ FROM lifeiq_transaction_stage t LEFT JOIN evidence e USING(transaction_id)
+ JOIN lifeiq_configuration c ON c.config_group='settings' AND c.scope_id='global' AND c.config_key='policy'
+)
+SELECT l.*, date_trunc('week',local_date)::date week_start,
+ date_trunc('month',local_date)::date month_start, to_char(local_date,'Dy') weekday,
+ extract(isodow FROM local_date)>5 is_weekend,
+ extract(year FROM local_date - interval '3 months') financial_year_start,
+ CASE WHEN transaction_type='CREDIT' THEN amount ELSE -amount END signed_amount,
+ CASE WHEN eligible AND transaction_nature='INCOME' THEN amount ELSE 0 END income_amount,
+ CASE WHEN eligible AND transaction_nature='EXPENSE' THEN amount
+      WHEN eligible AND transaction_nature='REFUND' THEN -amount ELSE 0 END expense_amount
+FROM localised l;
 
--- 3. Android Screen Time / App Usage logs
-CREATE TABLE IF NOT EXISTS app_usage_logs (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    usage_date DATE NOT NULL,
-    hour_bucket SMALLINT NOT NULL DEFAULT -1, -- -1 for daily aggregate, 0-23 for hourly
-    package_name VARCHAR(255) NOT NULL,
-    app_label VARCHAR(128) NOT NULL,
-    app_category VARCHAR(64) NOT NULL DEFAULT 'Other',
-    duration_seconds INTEGER NOT NULL CHECK (duration_seconds >= 0),
-    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (usage_date, hour_bucket, package_name)
-);
-
--- 4. Recurring Subscriptions & EMIs
-CREATE TABLE IF NOT EXISTS subscriptions_emis (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    title VARCHAR(255) NOT NULL,
-    amount NUMERIC(12, 2) NOT NULL,
-    billing_cycle VARCHAR(32) NOT NULL DEFAULT 'MONTHLY', -- MONTHLY, QUARTERLY, YEARLY
-    next_due_date DATE,
-    payment_source VARCHAR(64),
-    status VARCHAR(32) NOT NULL DEFAULT 'ACTIVE', -- ACTIVE, PAUSED, COMPLETED
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 5. Household Inventory & Warranties (linked to transactions when an order has trackable items)
-CREATE TABLE IF NOT EXISTS inventory_warranties (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    transaction_id UUID REFERENCES transactions(id) ON DELETE SET NULL,
-    item_name VARCHAR(255) NOT NULL,
-    purchase_date DATE NOT NULL,
-    warranty_expiry DATE,
-    invoice_path VARCHAR(512),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 6. Encrypted Integration Secrets (Gmail/Outlook OAuth tokens, PDF passwords, API keys)
-CREATE TABLE IF NOT EXISTS integration_secrets (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    secret_key VARCHAR(64) NOT NULL UNIQUE,
-    encrypted_value TEXT NOT NULL,
-    hint VARCHAR(32) NOT NULL DEFAULT 'configured',
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 7. Stored Uploaded PDF Statements (Google Pay, Bank Statements)
-CREATE TABLE IF NOT EXISTS uploaded_documents (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    source_type VARCHAR(32) NOT NULL, -- GPAY_PDF, BANK_PDF
-    original_filename VARCHAR(255) NOT NULL,
-    stored_path VARCHAR(512) NOT NULL,
-    file_sha256 VARCHAR(64) NOT NULL UNIQUE,
-    page_count INTEGER NOT NULL DEFAULT 0,
-    uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 8. Persistent AI Assistant Chat History
-CREATE TABLE IF NOT EXISTS ai_chat_messages (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    role VARCHAR(16) NOT NULL CHECK (role IN ('user', 'ai')),
-    message_text TEXT NOT NULL,
-    highlights_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+CREATE VIEW lifeiq_daily_usage_view AS
+WITH daily AS (
+ SELECT u.*,sum(usage_seconds) OVER (PARTITION BY device_id,usage_date) device_seconds
+ FROM lifeiq_daily_usage_stage u
+)
+SELECT d.*,round(d.usage_seconds/60.0,2) minutes,
+ round(100.0*d.usage_seconds/nullif(device_seconds,0),2) share_percent,
+ d.usage_seconds-p.usage_seconds change_seconds
+FROM daily d LEFT JOIN lifeiq_daily_usage_stage p
+ ON p.device_id=d.device_id AND p.package_name=d.package_name AND p.usage_date=d.usage_date-1;
+COMMIT;

@@ -15,4 +15,4 @@ Kotlin + Jetpack Compose companion app that captures personal screen time, bank/
 2. Let Gradle sync (minSdk 26 / Android 8.0+, targetSdk 35).
 3. Run on an emulator or plug in your Android phone with **USB Debugging** enabled and click **Run** (no Play Store upload needed).
 4. In the app's **Home** tab, enable the 3 permissions (**READ_SMS**, **UsageStats**, **Notification Access**).
-5. In the **Settings** tab, enter your PC's LAN IP or Tailscale IP (e.g., `http://192.168.1.10:8000`) and your `LIFEIQ_API_KEY`.
+5. Run `adb reverse tcp:8000 tcp:8000` and `adb reverse tcp:5173 tcp:5173` over a trusted USB connection. Set the backend URL to `http://127.0.0.1:8000` and frontend to `http://127.0.0.1:5173`. Use the device key from `secrets/next_device.txt`. Keep the owner key separate.

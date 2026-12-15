@@ -1,0 +1,36 @@
+name: lifeiq-tests
+services:
+  lifeiq-test-pg:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+  test:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql://postgres@lifeiq-test-pg/postgres
+      ARCHIVE_DIR: /tmp/archive
+      UPLOAD_BYTES: 1000000
+      PYTHONDONTWRITEBYTECODE: "1"
+    depends_on:
+      lifeiq-test-pg: {condition: service_healthy}
+    volumes:
+      - ./backend/tests:/app/tests:ro
+    command:
+      - python
+      - -c
+      - |
+        import os, secrets, pytest
+        for role in ("API","MASTER","DEVICE","SCHEDULER"):
+            os.environ["LIFEIQ_"+role+"_KEY"]=secrets.token_hex()
+        raise SystemExit(pytest.main(["-q","-p","no:cacheprovider","tests"]))
+networks:
+  default:
+    internal: true
