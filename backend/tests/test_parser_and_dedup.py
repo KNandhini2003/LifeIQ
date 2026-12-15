@@ -186,6 +186,15 @@ def test_demo_seed_subscriptions_inventory_and_ai_assistant() -> None:
     ai_emi = client.post("/api/v1/ai/ask", json={"question": "Show active EMIs"}).json()
     assert "3 active subscriptions" in ai_emi["answer"]
 
+    history = client.get("/api/v1/ai/history").json()
+    assert len(history) == 4
+    assert history[0]["role"] == "user"
+    assert history[1]["role"] == "ai"
+
+    clear_res = client.delete("/api/v1/ai/history")
+    assert clear_res.status_code == 200
+    assert client.get("/api/v1/ai/history").json() == []
+
     status = client.get("/api/v1/integrations/status").json()
     assert "sms_events_count" in status
 

@@ -8,15 +8,16 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse
-from sqlalchemy import desc, func, select
+from sqlalchemy import delete, desc, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.models.tables import AppUsageLog, InventoryWarranty, RawIngestionLog, SubscriptionEmi, Transaction, UploadedDocument
+from app.models.tables import AiChatMessage, AppUsageLog, InventoryWarranty, RawIngestionLog, SubscriptionEmi, Transaction, UploadedDocument
 from app.schemas.ingestion import (
     AiAskIn,
     AiAskOut,
+    AiChatMessageOut,
     AnalyticsSummary,
     AppUsageSummary,
     CategorySpend,
@@ -486,10 +487,28 @@ def get_integrations_status(db: Session = Depends(get_db)) -> IntegrationsStatus
     )
 
 
+@router.get("/ai/history", response_model=list[AiChatMessageOut])
+def get_ai_chat_history(limit: int = Query(default=100, ge=1, le=500), db: Session = Depends(get_db)) -> list[AiChatMessage]:
+    """Return persistent AI Assistant conversation messages in chronological order."""
+    return list(db.scalars(select(AiChatMessage).order_by(AiChatMessage.created_at.asc()).limit(limit)).all())
+
+
+@router.delete("/ai/history")
+def clear_ai_chat_history(db: Session = Depends(get_db)) -> dict[str, bool]:
+    """Clear stored AI Assistant conversation history."""
+    db.execute(delete(AiChatMessage))
+    db.commit()
+    return {"cleared": True}
+
+
 @router.post("/ai/ask", response_model=AiAskOut)
 def ask_ai_assistant(payload: AiAskIn, db: Session = Depends(get_db)) -> AiAskOut:
-    """Answer personal finance, screen-time, EMI, and warranty questions from PostgreSQL."""
-    answer, highlights = answer_lifeiq_question(db, payload.question)
+    """Answer personal finance, screen-time, EMI, and warranty questions and persist chat history."""
+    question = payload.question.strip()
+    answer, highlights = answer_lifeiq_question(db, question)
+    db.add(AiChatMessage(role="user", message_text=question, highlights_json=[]))
+    db.add(AiChatMessage(role="ai", message_text=answer, highlights_json=highlights))
+    db.commit()
     return AiAskOut(answer=answer, highlights=highlights)
 
 

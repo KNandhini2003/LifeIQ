@@ -104,3 +104,12 @@ CREATE TABLE IF NOT EXISTS uploaded_documents (
     page_count INTEGER NOT NULL DEFAULT 0,
     uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 8. Persistent AI Assistant Chat History
+CREATE TABLE IF NOT EXISTS ai_chat_messages (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    role VARCHAR(16) NOT NULL CHECK (role IN ('user', 'ai')),
+    message_text TEXT NOT NULL,
+    highlights_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

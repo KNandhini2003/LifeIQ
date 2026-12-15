@@ -136,3 +136,15 @@ class UploadedDocument(Base):
     file_sha256: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     uploaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class AiChatMessage(Base):
+    """Persistent conversation history for the LifeIQ AI Assistant."""
+
+    __tablename__ = "ai_chat_messages"
+
+    id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True, default=_uuid_str)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)  # user | ai
+    message_text: Mapped[str] = mapped_column(Text, nullable=False)
+    highlights_json: Mapped[list] = mapped_column(JSONVariant, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False, index=True)

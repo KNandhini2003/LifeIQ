@@ -1,11 +1,13 @@
-import { ChangeEvent, FormEvent, useEffect, useState } from "react";
+import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
 import {
   addInventoryItem,
   addSubscription,
   AnalyticsSummary,
   API_BASE,
   askAssistant,
+  clearAiHistory,
   deleteSecret,
+  fetchAiHistory,
   fetchDocuments,
   fetchGmailAccounts,
   fetchGoogleAuthUrl,
@@ -73,7 +75,7 @@ function CategoryDonut({ items }: { items: { category: string; total: string }[]
   return (
     <div className="donut-wrap">
       <svg width="140" height="140" viewBox="0 0 140 140">
-        <circle cx="70" cy="70" r={radius} fill="none" stroke="#1e293b" strokeWidth="18" />
+        <circle cx="70" cy="70" r={radius} fill="none" stroke="var(--track-bg)" strokeWidth="18" />
         {items.map((item, idx) => {
           const val = Number(item.total);
           const fraction = val / totalSum;
@@ -128,14 +130,27 @@ export default function App() {
   const [pdfPassword, setPdfPassword] = useState("");
   const [banner, setBanner] = useState<string>("");
 
-  // AI Assistant state
+  // AI Assistant & Theme states (chat stored in PostgreSQL; theme stored locally)
+  const [theme, setTheme] = useState<"dark" | "light">(() =>
+    localStorage.getItem("lifeiq_theme") === "light" ? "light" : "dark"
+  );
+  const [isChatOpen, setIsChatOpen] = useState(false);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(
+    () => localStorage.getItem("lifeiq_sidebar_collapsed") === "true"
+  );
   const [aiInput, setAiInput] = useState("");
-  const [aiMessages, setAiMessages] = useState<ChatMessage[]>([
-    {
-      role: "ai",
-      text: "Ask me about your spending, food orders, screen time, upcoming EMIs, or warranties.",
-    },
-  ]);
+  const [aiMessages, setAiMessages] = useState<ChatMessage[]>([]);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("lifeiq_theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem("lifeiq_sidebar_collapsed", String(isSidebarCollapsed));
+  }, [isSidebarCollapsed]);
 
   // Subscription & Inventory form states
   const [subTitle, setSubTitle] = useState("");
@@ -159,13 +174,14 @@ export default function App() {
 
   const loadAll = async () => {
     try {
-      const [sumData, txnData, subData, invData, intData, docData] = await Promise.all([
+      const [sumData, txnData, subData, invData, intData, docData, chatRows] = await Promise.all([
         fetchSummary(),
         fetchTransactions(100),
         fetchSubscriptions(),
         fetchInventory(),
         fetchIntegrationsStatus(),
         fetchDocuments(),
+        fetchAiHistory(),
       ]);
       setSummary(sumData);
       setTransactions(txnData);
@@ -173,6 +189,13 @@ export default function App() {
       setInventory(invData);
       setIntegrations(intData);
       setDocuments(docData);
+      setAiMessages(
+        chatRows.map((m) => ({
+          role: m.role,
+          text: m.message_text,
+          highlights: m.highlights_json,
+        }))
+      );
     } catch (err) {
       setBanner(err instanceof Error ? err.message : "Backend unreachable");
     }
@@ -293,205 +316,235 @@ export default function App() {
     await loadAll();
   };
 
+  useEffect(() => {
+    if (isChatOpen) {
+      chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [aiMessages, isChatOpen]);
+
   const orders = transactions.filter((t) => Boolean(t.platform));
   const maxAppSeconds = Math.max(1, ...(summary?.top_apps.map((a) => a.total_seconds) ?? [1]));
 
+  const navItems: [TabId, string, string][] = [
+    ["overview", "Overview", "📊"],
+    ["finances", "Finances", "💳"],
+    ["orders", "Orders", "🛍️"],
+    ["screentime", "Screen Time", "📱"],
+    ["subscriptions", "Subscriptions & EMIs", "🗓️"],
+    ["inventory", "Inventory", "📦"],
+    ["settings", "Settings (Gmail & SMS)", "⚙️"],
+  ];
+
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <h1 className="brand-title">LifeIQ</h1>
-          <span className="pill-beta">PERSONAL</span>
+    <div className="app-layout">
+      {isSidebarOpen && (
+        <div className="sidebar-backdrop" onClick={() => setIsSidebarOpen(false)} />
+      )}
+
+      <aside className={`sidebar ${isSidebarOpen ? "open" : ""} ${isSidebarCollapsed ? "collapsed" : ""}`}>
+        <div className="sidebar-header">
+          <div className="brand">
+            <button
+              className="hamburger-btn"
+              onClick={() => {
+                if (window.innerWidth <= 860) {
+                  setIsSidebarOpen(false);
+                } else {
+                  setIsSidebarCollapsed((prev) => !prev);
+                }
+              }}
+              aria-label="Toggle sidebar"
+              title="Toggle menu"
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                <path d="M3 6h18M3 12h18M3 18h18" />
+              </svg>
+            </button>
+            <div className="brand brand-text-group">
+              <h1 className="brand-title">LifeIQ</h1>
+              <span className="pill-beta">PERSONAL</span>
+            </div>
+          </div>
+          <button
+            className="btn-secondary sidebar-close-btn"
+            style={{ padding: "4px 9px" }}
+            onClick={() => setIsSidebarOpen(false)}
+          >
+            ✕
+          </button>
         </div>
 
-        <nav className="nav-tabs">
-          {(
-            [
-              ["overview", "Overview"],
-              ["finances", "Finances"],
-              ["orders", "Orders"],
-              ["screentime", "Screen Time"],
-              ["subscriptions", "Subscriptions & EMIs"],
-              ["inventory", "Inventory"],
-              ["settings", "Settings (Gmail & SMS)"],
-            ] as [TabId, string][]
-          ).map(([id, label]) => (
+        <nav className="sidebar-nav">
+          {navItems.map(([id, label, icon]) => (
             <button
               key={id}
-              className={`nav-tab ${activeTab === id ? "active" : ""}`}
-              onClick={() => setActiveTab(id)}
+              className={`sidebar-link ${activeTab === id ? "active" : ""}`}
+              title={label}
+              onClick={() => {
+                setActiveTab(id);
+                setIsSidebarOpen(false);
+              }}
             >
-              {label}
+              <span style={{ fontSize: "1.15rem" }}>{icon}</span>
+              <span className="sidebar-label">{label}</span>
             </button>
           ))}
         </nav>
-      </header>
 
-      {banner && (
-        <div className="card" style={{ marginBottom: 14, borderColor: "var(--accent)", display: "flex", justifyContent: "space-between" }}>
-          <span>{banner}</span>
-          <button className="btn-secondary" style={{ padding: "2px 8px" }} onClick={() => setBanner("")}>
-            Dismiss
+        <div className="sidebar-footer">
+          <button
+            className="sidebar-link"
+            title={theme === "dark" ? "Light Mode" : "Dark Mode"}
+            onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+          >
+            <span style={{ fontSize: "1.15rem" }}>{theme === "dark" ? "☀️" : "🌙"}</span>
+            <span className="sidebar-label">{theme === "dark" ? "Light Mode" : "Dark Mode"}</span>
           </button>
         </div>
-      )}
+      </aside>
 
-      {activeTab === "overview" && (
-        <div className="overview-layout">
-          <div>
-            <section className="kpi-grid">
-              <div className="card">
-                <div className="kpi-label">Total Spend (Debit)</div>
-                <div className="kpi-value">₹{Number(summary?.total_debit ?? 0).toLocaleString("en-IN")}</div>
-                <div className="kpi-sub">Credits: ₹{Number(summary?.total_credit ?? 0).toLocaleString("en-IN")}</div>
-              </div>
-              <div className="card">
-                <div className="kpi-label">Tracked Screen Time</div>
-                <div className="kpi-value">{formatDuration(summary?.total_screen_time_seconds ?? 0)}</div>
-                <div className="kpi-sub">{summary?.top_apps.length ?? 0} tracked apps</div>
-              </div>
-              <div className="card">
-                <div className="kpi-label">Active EMIs & Bills</div>
-                <div className="kpi-value">
-                  {summary?.active_emi_count ?? 0} · ₹{Number(summary?.active_emi_monthly_total ?? 0).toLocaleString("en-IN")}
+      <div className="main-area">
+        <header className="mobile-topbar">
+          <div className="brand">
+            <button
+              className="hamburger-btn"
+              onClick={() => setIsSidebarOpen(true)}
+              aria-label="Open menu"
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                <path d="M3 6h18M3 12h18M3 18h18" />
+              </svg>
+            </button>
+            <h1 className="brand-title">LifeIQ</h1>
+            <span className="pill-beta">PERSONAL</span>
+          </div>
+          <button
+            className="btn-secondary"
+            style={{ padding: "6px 10px" }}
+            onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+            aria-label="Toggle theme"
+          >
+            {theme === "dark" ? "☀️" : "🌙"}
+          </button>
+        </header>
+
+        <main className="main-content">
+          {banner && (
+            <div className="card" style={{ marginBottom: 14, borderColor: "var(--accent)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span>{banner}</span>
+              <button className="btn-secondary" style={{ padding: "2px 8px" }} onClick={() => setBanner("")}>
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {activeTab === "overview" && (
+            <div>
+              <section className="kpi-grid">
+                <div className="card">
+                  <div className="kpi-label">Total Spend (Debit)</div>
+                  <div className="kpi-value">₹{Number(summary?.total_debit ?? 0).toLocaleString("en-IN")}</div>
+                  <div className="kpi-sub">Credits: ₹{Number(summary?.total_credit ?? 0).toLocaleString("en-IN")}</div>
                 </div>
-                <div className="kpi-sub">Recurring monthly</div>
-              </div>
-              <div className="card">
-                <div className="kpi-label">Consolidated Records</div>
-                <div className="kpi-value">{summary?.transaction_count ?? 0}</div>
-                <div className="kpi-sub">{orders.length} platform orders</div>
-              </div>
-            </section>
-
-            <section className="two-col">
-              <div className="card">
-                <h3 style={{ marginTop: 0 }}>Spending by Category</h3>
-                <CategoryDonut items={summary?.category_breakdown ?? []} />
-              </div>
-
-              <div className="card">
-                <h3 style={{ marginTop: 0 }}>App Screen Time</h3>
-                {summary?.top_apps.length ? (
-                  summary.top_apps.map((app) => (
-                    <div className="bar-row" key={app.app_label}>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.86rem" }}>
-                        <span>{app.app_label}</span>
-                        <strong>{formatDuration(app.total_seconds)}</strong>
-                      </div>
-                      <div className="bar-track">
-                        <div className="bar-fill" style={{ width: `${(app.total_seconds / maxAppSeconds) * 100}%` }} />
-                      </div>
-                    </div>
-                  ))
-                ) : (
-                  <p style={{ color: "var(--muted)" }}>Sync the Android companion app to view usage.</p>
-                )}
-              </div>
-            </section>
-
-            <section className="two-col">
-              <div className="card">
-                <h3 style={{ marginTop: 0 }}>Recent Consolidated Orders</h3>
-                {orders.slice(0, 5).map((o) => (
-                  <div className="list-item" key={o.id}>
-                    <div>
-                      <strong>{o.platform}</strong>{" "}
-                      <span style={{ color: "var(--muted)" }}>· {o.category}</span>
-                    </div>
-                    <strong>₹{Number(o.amount).toLocaleString("en-IN")}</strong>
+                <div className="card">
+                  <div className="kpi-label">Tracked Screen Time</div>
+                  <div className="kpi-value">{formatDuration(summary?.total_screen_time_seconds ?? 0)}</div>
+                  <div className="kpi-sub">{summary?.top_apps.length ?? 0} tracked apps</div>
+                </div>
+                <div className="card">
+                  <div className="kpi-label">Active EMIs & Bills</div>
+                  <div className="kpi-value">
+                    {summary?.active_emi_count ?? 0} · ₹{Number(summary?.active_emi_monthly_total ?? 0).toLocaleString("en-IN")}
                   </div>
-                ))}
-                {!orders.length && <p style={{ color: "var(--muted)" }}>No platform orders yet.</p>}
-              </div>
+                  <div className="kpi-sub">Recurring monthly</div>
+                </div>
+                <div className="card">
+                  <div className="kpi-label">Consolidated Records</div>
+                  <div className="kpi-value">{summary?.transaction_count ?? 0}</div>
+                  <div className="kpi-sub">{orders.length} platform orders</div>
+                </div>
+              </section>
 
-              <div className="card">
-                <h3 style={{ marginTop: 0 }}>Upcoming Bills & Warranties</h3>
-                {subscriptions.slice(0, 3).map((s) => {
-                  const days = daysUntil(s.next_due_date);
-                  return (
-                    <div className="list-item" key={s.id}>
-                      <div>
-                        <strong>{s.title}</strong>
-                        <div style={{ fontSize: "0.78rem", color: "var(--muted)" }}>
-                          ₹{Number(s.amount).toLocaleString("en-IN")} · {s.payment_source || s.billing_cycle}
+              <section className="two-col">
+                <div className="card">
+                  <h3 style={{ marginTop: 0 }}>Spending by Category</h3>
+                  <CategoryDonut items={summary?.category_breakdown ?? []} />
+                </div>
+
+                <div className="card">
+                  <h3 style={{ marginTop: 0 }}>App Screen Time</h3>
+                  {summary?.top_apps.length ? (
+                    summary.top_apps.map((app) => (
+                      <div className="bar-row" key={app.app_label}>
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.86rem" }}>
+                          <span>{app.app_label}</span>
+                          <strong>{formatDuration(app.total_seconds)}</strong>
+                        </div>
+                        <div className="bar-track">
+                          <div className="bar-fill" style={{ width: `${(app.total_seconds / maxAppSeconds) * 100}%` }} />
                         </div>
                       </div>
-                      <span className={`badge ${days !== null && days <= 5 ? "badge-warn" : ""}`}>
-                        {days !== null ? `Due in ${days}d` : s.billing_cycle}
-                      </span>
-                    </div>
-                  );
-                })}
-                {inventory.slice(0, 2).map((i) => {
-                  const days = daysUntil(i.warranty_expiry);
-                  return (
-                    <div className="list-item" key={i.id}>
-                      <div>
-                        <strong>{i.item_name}</strong>
-                        <div style={{ fontSize: "0.78rem", color: "var(--muted)" }}>Warranty tracking</div>
-                      </div>
-                      <span className={`badge ${days !== null && days <= 30 ? "badge-warn" : "badge-cyan"}`}>
-                        {days !== null ? `Expires in ${days}d` : "Active"}
-                      </span>
-                    </div>
-                  );
-                })}
-                {!subscriptions.length && !inventory.length && (
-                  <p style={{ color: "var(--muted)" }}>Add bills or warranties in their tabs.</p>
-                )}
-              </div>
-            </section>
-          </div>
-
-          <aside className="card ai-panel">
-            <div>
-              <h3 style={{ margin: "0 0 4px" }}>LifeIQ AI Assistant</h3>
-              <span style={{ fontSize: "0.78rem", color: "var(--accent)" }}>● Grounded on live PostgreSQL</span>
-            </div>
-
-            <div className="chip-row">
-              {["Food spend?", "Screen time?", "Active EMIs?", "Warranties?"].map((q) => (
-                <button key={q} className="chip" onClick={() => void handleAskAi(q)}>
-                  {q}
-                </button>
-              ))}
-            </div>
-
-            <div className="ai-messages">
-              {aiMessages.map((msg, i) => (
-                <div key={i} className={msg.role === "user" ? "bubble-user" : "bubble-ai"}>
-                  <div>{msg.text}</div>
-                  {msg.highlights && msg.highlights.length > 0 && (
-                    <ul style={{ margin: "6px 0 0", paddingLeft: 18, color: "var(--muted)" }}>
-                      {msg.highlights.map((h) => (
-                        <li key={h}>{h}</li>
-                      ))}
-                    </ul>
+                    ))
+                  ) : (
+                    <p style={{ color: "var(--muted)" }}>Sync the Android companion app to view usage.</p>
                   )}
                 </div>
-              ))}
-            </div>
+              </section>
 
-            <form
-              className="input-row"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void handleAskAi(aiInput);
-              }}
-            >
-              <input
-                value={aiInput}
-                onChange={(e) => setAiInput(e.target.value)}
-                placeholder="Ask LifeIQ..."
-              />
-              <button type="submit" className="btn">
-                Ask
-              </button>
-            </form>
-          </aside>
-        </div>
-      )}
+              <section className="two-col">
+                <div className="card">
+                  <h3 style={{ marginTop: 0 }}>Recent Consolidated Orders</h3>
+                  {orders.slice(0, 5).map((o) => (
+                    <div className="list-item" key={o.id}>
+                      <div>
+                        <strong>{o.platform}</strong>{" "}
+                        <span style={{ color: "var(--muted)" }}>· {o.category}</span>
+                      </div>
+                      <strong>₹{Number(o.amount).toLocaleString("en-IN")}</strong>
+                    </div>
+                  ))}
+                  {!orders.length && <p style={{ color: "var(--muted)" }}>No platform orders yet.</p>}
+                </div>
+
+                <div className="card">
+                  <h3 style={{ marginTop: 0 }}>Upcoming Bills & Warranties</h3>
+                  {subscriptions.slice(0, 3).map((s) => {
+                    const days = daysUntil(s.next_due_date);
+                    return (
+                      <div className="list-item" key={s.id}>
+                        <div>
+                          <strong>{s.title}</strong>
+                          <div style={{ fontSize: "0.78rem", color: "var(--muted)" }}>
+                            ₹{Number(s.amount).toLocaleString("en-IN")} · {s.payment_source || s.billing_cycle}
+                          </div>
+                        </div>
+                        <span className={`badge ${days !== null && days <= 5 ? "badge-warn" : ""}`}>
+                          {days !== null ? `Due in ${days}d` : s.billing_cycle}
+                        </span>
+                      </div>
+                    );
+                  })}
+                  {inventory.slice(0, 2).map((i) => {
+                    const days = daysUntil(i.warranty_expiry);
+                    return (
+                      <div className="list-item" key={i.id}>
+                        <div>
+                          <strong>{i.item_name}</strong>
+                          <div style={{ fontSize: "0.78rem", color: "var(--muted)" }}>Warranty tracking</div>
+                        </div>
+                        <span className={`badge ${days !== null && days <= 30 ? "badge-warn" : "badge-cyan"}`}>
+                          {days !== null ? `Expires in ${days}d` : "Active"}
+                        </span>
+                      </div>
+                    );
+                  })}
+                  {!subscriptions.length && !inventory.length && (
+                    <p style={{ color: "var(--muted)" }}>Add bills or warranties in their tabs.</p>
+                  )}
+                </div>
+              </section>
+            </div>
+          )}
 
       {(activeTab === "finances" || activeTab === "orders") && (
         <section className="card" style={{ overflowX: "auto" }}>
@@ -710,7 +763,7 @@ export default function App() {
             <div
               className="card"
               style={{
-                background: "#0b1220",
+                background: "var(--input-bg)",
                 marginBottom: 14,
                 fontFamily: "monospace",
                 fontSize: "0.82rem",
@@ -766,7 +819,7 @@ export default function App() {
               </label>
             </div>
             {vaultStatus && (
-              <div className="card" style={{ background: "#0b1220", borderColor: "var(--cyan)", marginBottom: 14, padding: "10px 12px", fontSize: "0.84rem" }}>
+              <div className="card" style={{ background: "var(--input-bg)", borderColor: "var(--cyan)", marginBottom: 14, padding: "10px 12px", fontSize: "0.84rem" }}>
                 {vaultStatus}
               </div>
             )}
@@ -941,6 +994,106 @@ export default function App() {
           </section>
         </div>
       )}
+        </main>
+      </div>
+
+      {isChatOpen && (
+        <div className="card chat-popup">
+          <div className="chat-popup-header">
+            <div>
+              <h3 style={{ margin: "0 0 2px", fontSize: "1rem" }}>LifeIQ AI Assistant</h3>
+              <span style={{ fontSize: "0.75rem", color: "var(--accent)" }}>
+                ● Saved in PostgreSQL
+              </span>
+            </div>
+            <div style={{ display: "flex", gap: 6 }}>
+              {aiMessages.length > 0 && (
+                <button
+                  className="btn-secondary"
+                  style={{ padding: "4px 9px", fontSize: "0.75rem" }}
+                  onClick={async () => {
+                    await clearAiHistory();
+                    setAiMessages([]);
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+              <button
+                className="btn-secondary"
+                style={{ padding: "4px 9px", fontSize: "0.78rem" }}
+                onClick={() => setIsChatOpen(false)}
+                aria-label="Close chat"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+
+          <div className="chip-row">
+            {["Food spend?", "Screen time?", "Active EMIs?", "Warranties?"].map((q) => (
+              <button key={q} className="chip" onClick={() => void handleAskAi(q)}>
+                {q}
+              </button>
+            ))}
+          </div>
+
+          <div className="ai-messages">
+            {aiMessages.length === 0 && (
+              <div className="bubble-ai">
+                Ask me about your spending, food orders, screen time, upcoming EMIs, or warranties. Your chat history is stored in PostgreSQL.
+              </div>
+            )}
+            {aiMessages.map((msg, i) => (
+              <div key={i} className={msg.role === "user" ? "bubble-user" : "bubble-ai"}>
+                <div>{msg.text}</div>
+                {msg.highlights && msg.highlights.length > 0 && (
+                  <ul style={{ margin: "6px 0 0", paddingLeft: 18, color: "var(--muted)" }}>
+                    {msg.highlights.map((h) => (
+                      <li key={h}>{h}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            ))}
+            <div ref={chatEndRef} />
+          </div>
+
+          <form
+            className="input-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleAskAi(aiInput);
+            }}
+          >
+            <input
+              value={aiInput}
+              onChange={(e) => setAiInput(e.target.value)}
+              placeholder="Ask LifeIQ..."
+            />
+            <button type="submit" className="btn">
+              Ask
+            </button>
+          </form>
+        </div>
+      )}
+
+      <button
+        className="chat-fab"
+        onClick={() => setIsChatOpen((prev) => !prev)}
+        aria-label={isChatOpen ? "Close LifeIQ AI Assistant" : "Open LifeIQ AI Assistant"}
+        title={isChatOpen ? "Close AI Assistant" : "Open AI Assistant"}
+      >
+        {isChatOpen ? (
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
+            <path d="M18 6L6 18M6 6l12 12" />
+          </svg>
+        ) : (
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+        )}
+      </button>
     </div>
   );
 }

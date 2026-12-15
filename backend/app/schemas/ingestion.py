@@ -246,6 +246,18 @@ class AiAskOut(BaseModel):
     highlights: list[str] = Field(default_factory=list)
 
 
+class AiChatMessageOut(BaseModel):
+    """Serialized persistent AI chat message."""
+
+    id: str
+    role: str
+    message_text: str
+    highlights_json: list[str] = Field(default_factory=list)
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
 class SecretUpsertIn(BaseModel):
     """Payload to store or update an encrypted integration secret."""
 

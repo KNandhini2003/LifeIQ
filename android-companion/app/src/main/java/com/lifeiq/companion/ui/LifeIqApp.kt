@@ -16,20 +16,35 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,21 +70,32 @@ import com.lifeiq.companion.data.LocalQueueStore
 import com.lifeiq.companion.sync.SyncManager
 import kotlinx.coroutines.launch
 
-private val LifeIqColors = darkColorScheme(
+private val LifeIqDarkColors = darkColorScheme(
     primary = Color(0xFF10B981),
     secondary = Color(0xFF06B6D4),
     background = Color(0xFF0B1120),
     surface = Color(0xFF111827),
 )
 
+private val LifeIqLightColors = lightColorScheme(
+    primary = Color(0xFF059669),
+    secondary = Color(0xFF0891B2),
+    background = Color(0xFFF1F5F9),
+    surface = Color(0xFFFFFFFF),
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LifeIqApp(onRequestSmsPermission: () -> Unit) {
-    MaterialTheme(colorScheme = LifeIqColors) {
+    var isDarkMode by remember { mutableStateOf(true) }
+
+    MaterialTheme(colorScheme = if (isDarkMode) LifeIqDarkColors else LifeIqLightColors) {
         val context = LocalContext.current
         val config = remember { AppConfigStore(context) }
         val queue = remember { LocalQueueStore(context) }
         val api = remember { LifeIqApiClient(config) }
         val scope = rememberCoroutineScope()
+        val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
 
         var selectedTab by remember { mutableIntStateOf(0) }
         var summary by remember { mutableStateOf<DashboardSummary?>(null) }
@@ -84,30 +110,116 @@ fun LifeIqApp(onRequestSmsPermission: () -> Unit) {
 
         LaunchedEffect(Unit) { refreshSummary() }
 
-        Scaffold(
-            bottomBar = {
-                NavigationBar {
-                    NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        icon = { androidx.compose.material3.Icon(Icons.Default.Home, contentDescription = "Home") },
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            drawerContent = {
+                ModalDrawerSheet {
+                    Text(
+                        text = "LifeIQ",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+                    )
+                    HorizontalDivider()
+                    Spacer(modifier = Modifier.height(8.dp))
+                    NavigationDrawerItem(
                         label = { Text("Home") },
+                        selected = selectedTab == 0,
+                        icon = { Icon(Icons.Default.Home, contentDescription = "Home") },
+                        onClick = {
+                            selectedTab = 0
+                            scope.launch { drawerState.close() }
+                        },
+                        modifier = Modifier.padding(horizontal = 12.dp),
                     )
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        icon = { androidx.compose.material3.Icon(Icons.Default.Dashboard, contentDescription = "Dashboard") },
+                    NavigationDrawerItem(
                         label = { Text("Dashboard") },
+                        selected = selectedTab == 1,
+                        icon = { Icon(Icons.Default.Dashboard, contentDescription = "Dashboard") },
+                        onClick = {
+                            selectedTab = 1
+                            scope.launch { drawerState.close() }
+                        },
+                        modifier = Modifier.padding(horizontal = 12.dp),
                     )
-                    NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        icon = { androidx.compose.material3.Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                    NavigationDrawerItem(
                         label = { Text("Settings") },
+                        selected = selectedTab == 2,
+                        icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                        onClick = {
+                            selectedTab = 2
+                            scope.launch { drawerState.close() }
+                        },
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider()
+                    Spacer(modifier = Modifier.height(8.dp))
+                    NavigationDrawerItem(
+                        label = { Text(if (isDarkMode) "Switch to Light Mode" else "Switch to Dark Mode") },
+                        selected = false,
+                        icon = {
+                            Icon(
+                                if (isDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                contentDescription = "Theme",
+                            )
+                        },
+                        onClick = {
+                            isDarkMode = !isDarkMode
+                            scope.launch { drawerState.close() }
+                        },
+                        modifier = Modifier.padding(horizontal = 12.dp),
                     )
                 }
-            }
-        ) { innerPadding ->
+            },
+        ) {
+            Scaffold(
+                topBar = {
+                    TopAppBar(
+                        navigationIcon = {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                Icon(Icons.Default.Menu, contentDescription = "Menu")
+                            }
+                        },
+                        title = {
+                            Text("LifeIQ", fontWeight = FontWeight.Bold)
+                        },
+                        actions = {
+                            IconButton(onClick = { isDarkMode = !isDarkMode }) {
+                                Icon(
+                                    if (isDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                    contentDescription = "Toggle theme",
+                                )
+                            }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                        ),
+                    )
+                },
+                bottomBar = {
+                    NavigationBar {
+                        NavigationBarItem(
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                            icon = { Icon(Icons.Default.Home, contentDescription = "Home") },
+                            label = { Text("Home") },
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 1,
+                            onClick = { selectedTab = 1 },
+                            icon = { Icon(Icons.Default.Dashboard, contentDescription = "Dashboard") },
+                            label = { Text("Dashboard") },
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                            label = { Text("Settings") },
+                        )
+                    }
+                },
+            ) { innerPadding ->
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -173,6 +285,7 @@ fun LifeIqApp(onRequestSmsPermission: () -> Unit) {
         }
     }
 }
+}
 
 @Composable
 private fun HomeScreen(
@@ -196,8 +309,7 @@ private fun HomeScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("LifeIQ Companion", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Text(statusMessage, style = MaterialTheme.typography.bodySmall, color = Color(0xFF9CA3AF))
+        Text(statusMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             KpiCard(

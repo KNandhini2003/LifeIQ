@@ -73,6 +73,14 @@ export interface AiResponse {
   highlights: string[];
 }
 
+export interface AiChatHistoryItem {
+  id: string;
+  role: "user" | "ai";
+  message_text: string;
+  highlights_json: string[];
+  created_at: string;
+}
+
 export interface GmailAccount {
   email: string;
   secret_key: string;
@@ -158,6 +166,11 @@ export const askAssistant = (question: string) =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ question }),
   });
+
+export const fetchAiHistory = () => requestJson<AiChatHistoryItem[]>("/api/v1/ai/history");
+
+export const clearAiHistory = () =>
+  requestJson<{ cleared: boolean }>("/api/v1/ai/history", { method: "DELETE" });
 
 export const seedDemoData = () =>
   requestJson<{ status: string }>("/api/v1/demo/seed", { method: "POST" });
